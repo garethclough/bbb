@@ -1,13 +1,37 @@
 
+<h3>Mode</h3>
+<form method="POST" action="/mode">
+    <label>
+        <input type="radio" name="mode" value="manual" {% if mode == 'manual' %}checked{% endif %}>
+        Manual
+    </label>
+    <label>
+        <input type="radio" name="mode" value="auto" {% if mode == 'auto' %}checked{% endif %}>
+        Automatic
+    </label>
+    <br><br>
+    <label>
+        Turn lights on when closer than
+        <input type="number" name="threshold_mm" min="0" max="255" value="{{ threshold_mm }}"> mm
+    </label>
+    <br><br>
+    <button type="submit">Save mode</button>
+</form>
+{% if mode == 'auto' %}
+    <p><em>Automatic mode: lights are controlled by the distance sensor. ON/OFF/FLASH are disabled.</em></p>
+{% endif %}
+
+<hr>
+
 <h3>Light Controls</h3>
 {% for led in leds %}
     <h4>LED {{ led.name }}</h4>
 
     <form method="POST" action="/">
         <input type="hidden" name="led_id" value="{{ led.id }}">
-        <input type="submit" value="ON" name="action">
-        <input type="submit" value="OFF" name="action">
-        <input type="submit" value="FLASH" name="action">
+        <input type="submit" value="ON" name="action" {% if mode == 'auto' %}disabled{% endif %}>
+        <input type="submit" value="OFF" name="action" {% if mode == 'auto' %}disabled{% endif %}>
+        <input type="submit" value="FLASH" name="action" {% if mode == 'auto' %}disabled{% endif %}>
 
         <br><br>
 
