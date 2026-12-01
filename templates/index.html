@@ -15,6 +15,14 @@
         <input type="number" name="threshold_mm" min="0" max="255" value="{{ threshold_mm }}"> mm
     </label>
     <br><br>
+    <label>
+        <input type="checkbox" name="camera_detect" {% if camera_detect %}checked{% endif %}>
+        Also turn lights on when the camera sees movement
+    </label>
+    {% if detection_available %}
+        <small>(or a face)</small>
+    {% endif %}
+    <br><br>
     <button type="submit">Save mode</button>
 </form>
 {% if mode == 'auto' %}
@@ -85,65 +93,71 @@
 <hr>
 
 <h3>ESP32 Camera</h3>
-<label>
-    ESP32 IP address
-    <input type="text" id="cam-ip" placeholder="192.168.1.50">
-</label>
-<button type="button" id="cam-connect">Connect</button>
-<button type="button" id="cam-stop">Stop</button>
-<p>Status: <span id="cam-status">Not connected</span></p>
+<form method="POST" action="/camera">
+    <label>
+        ESP32 address (IP, or serial port such as /dev/ttyS1)
+        <input type="text" name="camera_host" value="{{ camera_host }}" placeholder="192.168.1.50 or /dev/ttyS1">
+    </label>
+    <button type="submit">Save</button>
+    <small>(leave empty to stop)</small>
+</form>
+<p>Status: <span id="cam-status">--</span></p>
 <img id="cam-image" alt="ESP32 camera image" style="max-width: 640px; width: 100%; display: none;">
 
 <script>
-    const camIpEl = document.getElementById("cam-ip");
     const camStatusEl = document.getElementById("cam-status");
     const camImageEl = document.getElementById("cam-image");
-    let camIp = null;
-    let camTimer = null;
+    let lastFrameTime = null;
 
-    // Remember the last IP used
-    try { camIpEl.value = localStorage.getItem("esp32CamIp") || ""; } catch (e) {}
-
-    function scheduleNextCapture() {
-        if (camIp) camTimer = setTimeout(fetchCapture, 1000);
+    function setCamStatus(text, isError) {
+        camStatusEl.textContent = text;
+        camStatusEl.style.color = isError ? "#b00" : "";
     }
 
-    function fetchCapture() {
-        if (!camIp) return;
-        const img = new Image();
-        img.onload = () => {
-            camImageEl.src = img.src;
-            camImageEl.style.display = "block";
-            camStatusEl.textContent = "Connected (last update " + new Date().toLocaleTimeString() + ")";
-            camStatusEl.style.color = "";
-            scheduleNextCapture();
-        };
-        img.onerror = () => {
-            camStatusEl.textContent = "Cannot reach camera at " + camIp;
-            camStatusEl.style.color = "#b00";
-            scheduleNextCapture();
-        };
-        // Timestamp query avoids the browser serving a cached image
-        img.src = "http://" + camIp + "/capture?t=" + Date.now();
+    function loadFrame(frameTime) {
+        // Preload so the visible image only swaps once the new frame is ready
+        return new Promise(resolve => {
+            const img = new Image();
+            img.onload = () => {
+                camImageEl.src = img.src;
+                camImageEl.style.display = "block";
+                lastFrameTime = frameTime;
+                resolve();
+            };
+            img.onerror = resolve;
+            img.src = "/camera.jpg?t=" + frameTime;
+        });
     }
 
-    document.getElementById("cam-connect").addEventListener("click", () => {
-        const ip = camIpEl.value.trim();
-        if (!ip) {
-            camStatusEl.textContent = "Enter an IP address";
-            return;
+    async function updateCamera() {
+        try {
+            const response = await fetch("/camera/status");
+            const data = await response.json();
+            if (!data.host) {
+                setCamStatus("No camera configured", false);
+            } else if (data.error) {
+                setCamStatus("Cannot reach camera at " + data.host + ": " + data.error, true);
+            } else if (data.frame_time) {
+                // Only download the image when the BBB has a new frame
+                if (data.frame_time !== lastFrameTime) await loadFrame(data.frame_time);
+                let text = "Connected (last update " +
+                    new Date(data.frame_time * 1000).toLocaleTimeString() + ")";
+                if (data.motion_reported) {
+                    text += data.motion ? " - movement" : " - still";
+                    text += " (" + (data.motion_level / 10).toFixed(1) + "% changed)";
+                }
+                if (data.detection && data.faces > 0) {
+                    text += " - face detected";
+                }
+                setCamStatus(text, false);
+            } else {
+                setCamStatus("Connecting to " + data.host + "...", false);
+            }
+        } catch (e) {
+            setCamStatus("Cannot reach server", true);
         }
-        clearTimeout(camTimer);
-        camIp = ip;
-        try { localStorage.setItem("esp32CamIp", ip); } catch (e) {}
-        camStatusEl.textContent = "Connecting...";
-        fetchCapture();
-    });
+        setTimeout(updateCamera, 1000);
+    }
 
-    document.getElementById("cam-stop").addEventListener("click", () => {
-        camIp = null;
-        clearTimeout(camTimer);
-        camStatusEl.textContent = "Stopped";
-        camStatusEl.style.color = "";
-    });
+    updateCamera();
 </script>

@@ -1,6 +1,6 @@
 from gc import enable
 
-from flask import Flask, render_template, request, jsonify, redirect
+from flask import Flask, render_template, request, jsonify, redirect, Response
 from vl6180x_bbb import VL6180X, RANGE_ERRORS
 import Adafruit_BBIO.GPIO as GPIO
 import Adafruit_BBIO.PWM as PWM
@@ -9,6 +9,18 @@ import threading
 import json
 from pathlib import Path
 import subprocess
+import re
+import urllib.request
+import os
+import select
+import struct
+import termios
+
+try:
+    import cv2
+    import numpy as np
+except ImportError:  # detection is optional; install with: sudo apt install python3-opencv
+    cv2 = None
 
 
 LED_PIN_1 = "P9_14"
@@ -29,6 +41,19 @@ MODE_AUTO = "auto"
 DEFAULT_THRESHOLD_MM = 100   # lights on when something is closer than this
 AUTO_OFF_DELAY = 5.0         # seconds lights stay on after the target leaves
 AUTO_POLL_INTERVAL = 0.2     # seconds between sensor reads in auto mode
+CAMERA_POLL_INTERVAL = 1.0   # seconds between ESP32-CAM captures
+CAMERA_MOTION_INTERVAL = 0.25  # seconds between /motion requests over Wi-Fi (serial pushes instead)
+CAMERA_TIMEOUT = 5.0         # seconds to wait for the ESP32-CAM to respond
+MOTION_STALE_AFTER = 5.0     # ignore the motion state if the ESP32 hasn't reported for this long
+LIGHT_SETTLE_TIME = 3.0      # ignore camera motion this long after the lights switch (brightness change)
+SERIAL_TAGS = (b"JPG", b"ERR", b"MOT")  # message types on the serial link
+# Camera address: "host" / "host:port" for Wi-Fi, or a serial port such as "/dev/ttyS1"
+CAMERA_HOST_RE = re.compile(r"^([A-Za-z0-9.\-]+(:\d{1,5})?|/dev/tty(S|USB|ACM)\d+)$")
+CAMERA_SERIAL_BAUD = termios.B921600   # must match CAM_SERIAL_BAUD in esp32-cam.ino
+CAMERA_MAX_JPEG = 512 * 1024           # reject absurd lengths from a corrupted header
+# Header pins that must be switched to UART mode for each BBB serial port (TX, RX)
+UART_PINS = {"/dev/ttyS1": ("P9_24", "P9_26"), "/dev/ttyS4": ("P9_13", "P9_11")}
+DETECT_WIDTH = 320           # frames are shrunk to this width before detection (BBB is slow)
 
 class LED:
     def __init__(self, id, name, pwm_path, pin):
@@ -124,10 +149,275 @@ class DistanceSensor:
             result["error"] = RANGE_ERRORS.get(status, f"status {status}")
         return result, 200
 
+def loadFaceDetector():
+    """Return an OpenCV face detector, or None if OpenCV or the model file is missing."""
+    if cv2 is None:
+        return None
+    name = "haarcascade_frontalface_default.xml"
+    candidates = []
+    if hasattr(cv2, "data"):  # pip opencv ships its own copy
+        candidates.append(Path(cv2.data.haarcascades) / name)
+    candidates += [Path("/usr/share/opencv4/haarcascades") / name,
+                   Path("/usr/share/opencv/haarcascades") / name]
+    for path in candidates:
+        if path.exists():
+            detector = cv2.CascadeClassifier(str(path))
+            if not detector.empty():
+                return detector
+    print("Face detection disabled: could not find " + name)
+    return None
+
+
+class SerialPort:
+    """Minimal raw serial port using only the standard library (no pyserial needed)."""
+
+    def __init__(self, path, baud):
+        self.path = path
+        for pin in UART_PINS.get(path, ()):
+            subprocess.run(["config-pin", pin, "uart"], check=False)
+        self.fd = os.open(path, os.O_RDWR | os.O_NOCTTY)
+        try:
+            attrs = termios.tcgetattr(self.fd)
+            attrs[0] = 0                                        # iflag: no input processing
+            attrs[1] = 0                                        # oflag: no output processing
+            attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL  # 8N1, no modem control
+            attrs[3] = 0                                        # lflag: raw, no echo
+            attrs[4] = attrs[5] = baud
+            attrs[6][termios.VMIN] = 0
+            attrs[6][termios.VTIME] = 0
+            termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
+        except Exception:
+            os.close(self.fd)
+            raise
+
+    def close(self):
+        os.close(self.fd)
+
+    def discardInput(self):
+        termios.tcflush(self.fd, termios.TCIFLUSH)
+
+    def write(self, data):
+        while data:
+            data = data[os.write(self.fd, data):]
+
+    def waitReadable(self, timeout):
+        if timeout <= 0:
+            return False
+        ready, _, _ = select.select([self.fd], [], [], timeout)
+        return bool(ready)
+
+    def readExact(self, count, deadline):
+        buf = bytearray()
+        while len(buf) < count:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise TimeoutError(f"serial timeout ({len(buf)}/{count} bytes)")
+            ready, _, _ = select.select([self.fd], [], [], remaining)
+            if ready:
+                buf += os.read(self.fd, count - len(buf))
+        return bytes(buf)
+
+
+class Camera:
+    """Talks to an ESP32-CAM over Wi-Fi or serial: keeps the latest JPEG, tracks the motion the
+    ESP32 reports, and (if OpenCV is installed) looks for faces in each image."""
+
+    def __init__(self):
+        self.host = ""
+        self.lock = threading.Lock()
+        self.frame = None            # latest JPEG bytes
+        self.frame_time = None       # time.time() when the frame was captured
+        self.error = None
+        self.detector = loadFaceDetector()
+        self.faces = 0               # faces found in the latest frame
+        self.last_person_time = 0.0  # time.time() when a face was last seen
+        self.motion = False          # latest motion state reported by the ESP32
+        self.motion_level = 0        # share of pixels that changed, per mille
+        self.motion_time = None      # time.time() of the latest motion report
+        self.last_motion_time = 0.0  # time.time() when motion was last reported
+        # Only touched by the camera thread:
+        self.serial = None           # open SerialPort
+        self.next_capture = 0.0      # time.time() when the next image is due
+
+    # --- helpers shared by both links -------------------------------------------------------
+
+    def detectFaces(self, jpeg):
+        image = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+        if image is None:
+            return 0
+        height, width = image.shape
+        if width > DETECT_WIDTH:
+            image = cv2.resize(image, (DETECT_WIDTH, int(height * DETECT_WIDTH / width)))
+        image = cv2.equalizeHist(image)
+        faces = self.detector.detectMultiScale(image, scaleFactor=1.2, minNeighbors=5, minSize=(24, 24))
+        return len(faces)
+
+    def storeFrame(self, host, data):
+        if not data.startswith(b"\xff\xd8"):
+            raise ValueError("response is not a JPEG image")
+        now = time.time()
+        faces = self.detectFaces(data) if self.detector is not None else 0
+        with self.lock:
+            if host == self.host:  # ignore results for an address that was changed mid-fetch
+                self.frame = data
+                self.frame_time = now
+                self.error = None
+                self.faces = faces
+                if faces > 0:
+                    self.last_person_time = now
+
+    def storeMotion(self, host, motion, level):
+        now = time.time()
+        with self.lock:
+            if host == self.host:
+                self.motion = motion
+                self.motion_level = level
+                self.motion_time = now
+                if motion:
+                    self.last_motion_time = now
+
+    # --- Wi-Fi: poll /motion often, /capture once a second ----------------------------------
+
+    def httpStep(self, host):
+        start = time.time()
+        try:
+            with urllib.request.urlopen(f"http://{host}/motion", timeout=CAMERA_TIMEOUT) as response:
+                report = json.loads(response.read())
+            self.storeMotion(host, bool(report.get("motion")), int(report.get("level", 0)))
+        except Exception:
+            pass  # older firmware without /motion; image errors are reported by the capture below
+        if start >= self.next_capture:
+            self.next_capture = start + CAMERA_POLL_INTERVAL
+            with urllib.request.urlopen(f"http://{host}/capture", timeout=CAMERA_TIMEOUT) as response:
+                self.storeFrame(host, response.read())
+        time.sleep(max(0.0, CAMERA_MOTION_INTERVAL - (time.time() - start)))
+
+    # --- Serial: the ESP32 pushes "MOT" messages by itself; we ask for an image once a second --
+
+    def readSerialMessage(self, port, deadline):
+        """Message format: 3-byte tag + uint32 length + payload + uint32 byte-sum (little-endian)."""
+        window = b""
+        while window not in SERIAL_TAGS:  # skips boot messages or noise before a message
+            window = (window + port.readExact(1, deadline))[-3:]
+        (length,) = struct.unpack("<I", port.readExact(4, deadline))
+        limit = CAMERA_MAX_JPEG if window == b"JPG" else 16
+        if length > limit:
+            raise ValueError(f"bad {window.decode()} message length {length}")
+        payload = port.readExact(length, deadline)
+        (checksum,) = struct.unpack("<I", port.readExact(4, deadline))
+        if sum(payload) & 0xFFFFFFFF != checksum:
+            raise ValueError("checksum mismatch (noisy serial link?)")
+        return window, payload
+
+    def handleMotionMessage(self, host, payload):
+        if len(payload) != 4:
+            raise ValueError("bad MOT message")
+        (level,) = struct.unpack_from("<H", payload, 2)
+        self.storeMotion(host, payload[0] == 1, level)
+
+    def serialStep(self, host):
+        if self.serial is None:
+            self.serial = SerialPort(host, CAMERA_SERIAL_BAUD)
+            self.serial.discardInput()
+        port = self.serial
+
+        if time.time() < self.next_capture:
+            # Idle: wait for a motion message until the next image is due
+            if port.waitReadable(self.next_capture - time.time()):
+                tag, payload = self.readSerialMessage(port, time.time() + CAMERA_TIMEOUT)
+                if tag == b"MOT":
+                    self.handleMotionMessage(host, payload)
+                # A stray JPG/ERR is a late reply to an earlier request that timed out: ignore it
+            return
+
+        self.next_capture = time.time() + CAMERA_POLL_INTERVAL
+        port.write(b"CAPTURE\n")
+        deadline = time.time() + CAMERA_TIMEOUT
+        while True:
+            tag, payload = self.readSerialMessage(port, deadline)
+            if tag == b"MOT":  # motion messages can arrive before the image
+                self.handleMotionMessage(host, payload)
+            elif tag == b"ERR":
+                raise RuntimeError("ESP32 camera capture failed")
+            else:
+                self.storeFrame(host, payload)
+                return
+
+    # --- thread ------------------------------------------------------------------------------
+
+    def setHost(self, host):
+        with self.lock:
+            if host != self.host:
+                self.host = host
+                self.frame = None
+                self.frame_time = None
+                self.error = None
+                self.faces = 0
+                self.last_person_time = 0.0
+                self.motion = False
+                self.motion_level = 0
+                self.motion_time = None
+                self.last_motion_time = 0.0
+
+    def closeSerial(self):
+        if self.serial is not None:
+            self.serial.close()
+            self.serial = None
+
+    def run(self):
+        while True:
+            with self.lock:
+                host = self.host
+            if self.serial is not None and self.serial.path != host:
+                self.closeSerial()
+            if not host:
+                time.sleep(CAMERA_MOTION_INTERVAL)
+                continue
+            try:
+                if host.startswith("/dev/"):
+                    self.serialStep(host)
+                else:
+                    self.httpStep(host)
+            except Exception as e:
+                self.closeSerial()  # reopen next time, so a wedged port gets a clean start
+                with self.lock:
+                    if host == self.host:
+                        self.error = str(e)
+                time.sleep(1.0)
+
+    def latest(self):
+        with self.lock:
+            return self.frame
+
+    def motionNow(self):
+        """Latest motion state, or False if the ESP32 has gone quiet. Call with the lock held."""
+        return (self.motion and self.motion_time is not None
+                and time.time() - self.motion_time < MOTION_STALE_AFTER)
+
+    def status(self):
+        with self.lock:
+            return {
+                "host": self.host,
+                "ok": self.frame is not None and self.error is None,
+                "frame_time": self.frame_time,
+                "error": self.error,
+                "detection": self.detector is not None,
+                "faces": self.faces,
+                "motion_reported": self.motion_time is not None,
+                "motion": self.motionNow(),
+                "motion_level": self.motion_level,
+            }
+
+    def personSeenAt(self):
+        """When the camera last saw someone: ESP32 motion, or a face if OpenCV is installed."""
+        with self.lock:
+            return max(self.last_person_time, self.last_motion_time)
+
 app = Flask(__name__)
 threadRunning = False
 mode = MODE_MANUAL
 threshold_mm = DEFAULT_THRESHOLD_MM
+camera_detect = False   # in auto mode, also turn lights on when the camera sees someone
 
 SETTINGS_FILE = Path(__file__).with_name("settings.json")
 
@@ -138,6 +428,8 @@ led3 = LED("led3", "LED 3", PWM_PATH_3, LED_PIN_3)
 leds = [led1, led2, led3]
 
 distance_sensor = DistanceSensor("vl6180x", "Distance Sensor", bus_num=2)
+
+camera = Camera()
 
 def readTemperature():
     """Read temperature from the TMP36 sensor connected to TEMP_SENSOR_GPIO."""
@@ -159,7 +451,7 @@ def readTemperature():
 
 
 def loadSettings():
-    global mode, threshold_mm
+    global mode, threshold_mm, camera_detect
     try:
         with open(SETTINGS_FILE, "r") as file:
             settings = json.load(file)
@@ -168,6 +460,11 @@ def loadSettings():
             mode = settings["mode"]
         if isinstance(settings.get("threshold_mm"), (int, float)):
             threshold_mm = settings["threshold_mm"]
+        if isinstance(settings.get("camera_detect"), bool):
+            camera_detect = settings["camera_detect"]
+        camera_host = settings.get("camera_host")
+        if isinstance(camera_host, str) and CAMERA_HOST_RE.match(camera_host):
+            camera.setHost(camera_host)
 
         if isinstance(settings.get("led"), list):
             for setting_led in settings["led"]:
@@ -184,7 +481,9 @@ def loadSettings():
 
 def saveSettings():
     with open(SETTINGS_FILE, "w") as file:
-        settings_to_save = {"mode": mode, "threshold_mm": threshold_mm, "led": []}
+        settings_to_save = {"mode": mode, "threshold_mm": threshold_mm,
+                            "camera_host": camera.host, "camera_detect": camera_detect,
+                            "led": []}
         for led in leds:
             settings_to_save["led"].append({
                 "id": led.id,
@@ -209,28 +508,39 @@ def mainThread(led):
 def autoThread():
     """Runs forever; only drives the LEDs while in automatic mode."""
     last_seen = 0.0
+    lights_changed_at = 0.0
     while True:
         if mode == MODE_AUTO:
             reading, _ = distance_sensor.read()
             now = time.time()
             if reading["ok"] and reading["distance_mm"] < threshold_mm:
                 last_seen = now
+            if camera_detect:
+                # Switching the lights changes what the camera sees, which looks like motion.
+                # Ignore the camera briefly afterwards so the lights don't keep themselves on.
+                seen = camera.personSeenAt()
+                if seen > lights_changed_at + LIGHT_SETTLE_TIME:
+                    last_seen = max(last_seen, seen)
             should_be_on = (now - last_seen) < AUTO_OFF_DELAY
             for led in leds:
                 if should_be_on and not led.isOn:
                     led.turnOn()
+                    lights_changed_at = now
                 elif not should_be_on and led.isOn:
                     led.turnOff()
+                    lights_changed_at = now
         time.sleep(AUTO_POLL_INTERVAL)
 
 threading.Thread(target=autoThread, daemon=True).start()
+threading.Thread(target=camera.run, daemon=True).start()
 
 @app.route("/mode", methods=['POST'])
 def handleMode():
-    global mode, threshold_mm, threadRunning
+    global mode, threshold_mm, threadRunning, camera_detect
     new_mode = request.form.get("mode", mode)
     if new_mode not in (MODE_MANUAL, MODE_AUTO):
         return "Invalid mode", 400
+    camera_detect = request.form.get("camera_detect") == "on"
     try:
         threshold_mm = max(0, min(255, int(request.form.get("threshold_mm", threshold_mm))))
     except ValueError:
@@ -245,6 +555,27 @@ def handleMode():
 def handleSensor():
     reading, status_code = distance_sensor.read()
     return jsonify(reading), status_code
+
+@app.route("/camera", methods=['POST'])
+def handleCameraHost():
+    host = request.form.get("camera_host", "").strip()
+    if host and not CAMERA_HOST_RE.match(host):
+        return "Invalid camera address", 400
+    camera.setHost(host)
+    saveSettings()
+    return redirect("/")
+
+@app.route("/camera/status", methods=['GET'])
+def handleCameraStatus():
+    return jsonify(camera.status())
+
+@app.route("/camera.jpg", methods=['GET'])
+def handleCameraImage():
+    frame = camera.latest()
+    if frame is None:
+        return "No camera image available", 503
+    return Response(frame, mimetype="image/jpeg",
+                    headers={"Cache-Control": "no-store"})
 
 @app.route("/",methods=['GET','POST'])
 def handleRoute():
@@ -284,4 +615,6 @@ def handleRoute():
             saveSettings()
         else:
             pass # unknown
-    return render_template("index.html", leds=leds, mode=mode, threshold_mm=threshold_mm)
+    return render_template("index.html", leds=leds, mode=mode, threshold_mm=threshold_mm,
+                           camera_host=camera.host, camera_detect=camera_detect,
+                           detection_available=camera.detector is not None)
