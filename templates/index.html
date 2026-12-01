@@ -81,3 +81,69 @@
 
     updateDistance();
 </script>
+
+<hr>
+
+<h3>ESP32 Camera</h3>
+<label>
+    ESP32 IP address
+    <input type="text" id="cam-ip" placeholder="192.168.1.50">
+</label>
+<button type="button" id="cam-connect">Connect</button>
+<button type="button" id="cam-stop">Stop</button>
+<p>Status: <span id="cam-status">Not connected</span></p>
+<img id="cam-image" alt="ESP32 camera image" style="max-width: 640px; width: 100%; display: none;">
+
+<script>
+    const camIpEl = document.getElementById("cam-ip");
+    const camStatusEl = document.getElementById("cam-status");
+    const camImageEl = document.getElementById("cam-image");
+    let camIp = null;
+    let camTimer = null;
+
+    // Remember the last IP used
+    try { camIpEl.value = localStorage.getItem("esp32CamIp") || ""; } catch (e) {}
+
+    function scheduleNextCapture() {
+        if (camIp) camTimer = setTimeout(fetchCapture, 1000);
+    }
+
+    function fetchCapture() {
+        if (!camIp) return;
+        const img = new Image();
+        img.onload = () => {
+            camImageEl.src = img.src;
+            camImageEl.style.display = "block";
+            camStatusEl.textContent = "Connected (last update " + new Date().toLocaleTimeString() + ")";
+            camStatusEl.style.color = "";
+            scheduleNextCapture();
+        };
+        img.onerror = () => {
+            camStatusEl.textContent = "Cannot reach camera at " + camIp;
+            camStatusEl.style.color = "#b00";
+            scheduleNextCapture();
+        };
+        // Timestamp query avoids the browser serving a cached image
+        img.src = "http://" + camIp + "/capture?t=" + Date.now();
+    }
+
+    document.getElementById("cam-connect").addEventListener("click", () => {
+        const ip = camIpEl.value.trim();
+        if (!ip) {
+            camStatusEl.textContent = "Enter an IP address";
+            return;
+        }
+        clearTimeout(camTimer);
+        camIp = ip;
+        try { localStorage.setItem("esp32CamIp", ip); } catch (e) {}
+        camStatusEl.textContent = "Connecting...";
+        fetchCapture();
+    });
+
+    document.getElementById("cam-stop").addEventListener("click", () => {
+        camIp = null;
+        clearTimeout(camTimer);
+        camStatusEl.textContent = "Stopped";
+        camStatusEl.style.color = "";
+    });
+</script>
