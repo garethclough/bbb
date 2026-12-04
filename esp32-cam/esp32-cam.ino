@@ -35,6 +35,7 @@
 #define MOTION_PIXEL_THRESHOLD 25    // default: brightness change (0-255) for a pixel to count as changed
 #define MOTION_PERCENT         5.0   // default: % of pixels that must change to count as motion
 #define MOTION_HOLD_MS         2000  // report motion for this long after the last change
+#define MOTION_CONFIRM_FRAMES  2     // comparisons in a row over the threshold before it counts
 
 // Light level: -log2(exposure x gain), mapped to 0-255.
 // Auto exposure keeps the picture roughly the same brightness, so pixel brightness says
@@ -227,6 +228,13 @@ int computeLightLevel(int pixelAverage) {
 }
 unsigned long lastMotionMs = 0;
 bool motionSeen = false;
+int prevMean = 0;                // average brightness of prevFrame
+int motionStreak = 0;            // comparisons in a row over the threshold
+float peakChangedPercent = 0;    // highest % while motion is held
+
+bool motionActive() {
+    return motionSeen && millis() - lastMotionMs < MOTION_HOLD_MS;
+}
 unsigned long lastMotionCheck = 0;
 
 // Compare a JPEG frame with the previous one; updates the motion state.
@@ -241,32 +249,79 @@ void checkMotion(camera_fb_t *fb) {
         return;
     }
 
-    size_t changed = 0;
+    // Pass 1: RGB565 (high byte first) -> brightness 0-255, and the frame's average.
+    // The gray values are written over the start of rgb565Buf, which pass 1 has
+    // already read (byte i is written after bytes 2i and 2i+1 are read).
     uint32_t brightnessSum = 0;
     for (size_t i = 0; i < pixels; i++) {
-        // RGB565, high byte first -> approximate brightness 0-255
         uint16_t c = (rgb565Buf[2 * i] << 8) | rgb565Buf[2 * i + 1];
         uint8_t r = (c >> 11) << 3;
         uint8_t g = ((c >> 5) & 0x3F) << 2;
         uint8_t b = (c & 0x1F) << 3;
         uint8_t gray = (r * 77 + g * 150 + b * 29) >> 8;
+        rgb565Buf[i] = gray;
+        brightnessSum += gray;
+    }
+    int mean = brightnessSum / pixels;
 
-        if (prevPixels == pixels && abs((int)gray - (int)prevFrame[i]) > motionPixelThreshold) {
-            changed++;
+    // Pass 2: 3x3 blur into the second half of rgb565Buf. In the dark the camera runs
+    // at high gain and single pixels flicker; averaging neighbours cancels that out,
+    // while a real object covering several pixels still shows.
+    uint8_t *gray8 = rgb565Buf;
+    uint8_t *smooth = rgb565Buf + pixels;
+    for (size_t y = 0; y < h; y++) {
+        for (size_t x = 0; x < w; x++) {
+            int sum = 0, n = 0;
+            for (int dy = -1; dy <= 1; dy++) {
+                int yy = (int)y + dy;
+                if (yy < 0 || yy >= (int)h) continue;
+                for (int dx = -1; dx <= 1; dx++) {
+                    int xx = (int)x + dx;
+                    if (xx < 0 || xx >= (int)w) continue;
+                    sum += gray8[yy * w + xx];
+                    n++;
+                }
+            }
+            smooth[y * w + x] = sum / n;
+        }
+    }
+
+    // Pass 3: compare with the previous frame, after taking away each frame's
+    // average. A change of the whole picture's brightness (auto exposure hunting,
+    // mains flicker, a light switching) then cancels out; only local changes count.
+    size_t changed = 0;
+    for (size_t i = 0; i < pixels; i++) {
+        uint8_t gray = smooth[i];
+        if (prevPixels == pixels) {
+            int diff = ((int)gray - mean) - ((int)prevFrame[i] - prevMean);
+            if (abs(diff) > motionPixelThreshold) {
+                changed++;
+            }
         }
         prevFrame[i] = gray;
-        brightnessSum += gray;
     }
 
     if (prevPixels == pixels) {
         lastChangedPercent = changed * 100.0f / pixels;
+        // Only count it after MOTION_CONFIRM_FRAMES comparisons in a row, so one-off
+        // spikes don't trigger.
         if (lastChangedPercent >= motionPercentThreshold) {
+            motionStreak++;
+        } else {
+            motionStreak = 0;
+        }
+        if (motionStreak >= MOTION_CONFIRM_FRAMES) {
+            // Peak % while motion is held, so get:motion shows what triggered it
+            if (!motionActive() || lastChangedPercent > peakChangedPercent) {
+                peakChangedPercent = lastChangedPercent;
+            }
             lastMotionMs = millis();
             motionSeen = true;
         }
     }
     prevPixels = pixels;
-    lastPixelAverage = brightnessSum / pixels;
+    prevMean = mean;
+    lastPixelAverage = mean;
     lastBrightness = computeLightLevel(lastPixelAverage);
 }
 
@@ -290,15 +345,13 @@ void printBrightness() {
     Serial.printf("BRIGHTNESS,%d,%d,%d,%.2f\n", lastBrightness, lastPixelAverage, lastExposure, lastGain);
 }
 
-bool motionActive() {
-    return motionSeen && millis() - lastMotionMs < MOTION_HOLD_MS;
-}
-
 // Prints: MOTION,<0|1>,<changed %>,<ms since last motion or -1>,<brightness 0-255 or -1>
+// While motion is active the % is the peak that triggered it, otherwise the latest.
 void printMotion() {
     long since = motionSeen ? (long)(millis() - lastMotionMs) : -1;
-    Serial.printf("MOTION,%d,%.1f,%ld,%d\n", motionActive() ? 1 : 0, lastChangedPercent, since,
-                  lastBrightness);
+    bool active = motionActive();
+    Serial.printf("MOTION,%d,%.1f,%ld,%d\n", active ? 1 : 0,
+                  active ? peakChangedPercent : lastChangedPercent, since, lastBrightness);
 }
 
 // get:image:motion - MOTION line, then the JPEG

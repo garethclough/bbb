@@ -128,8 +128,12 @@ for a still picture and a light reading before switching anything on.
 | Light | Turned on by | Turns off |
 |---|---|---|
 | Driveway | Something closer than the distance threshold | 5 s after it moves away |
-| Doorway | Camera motion | 30 s after the last motion |
-| Hall | Camera motion (with Doorway) | 30 s after the last motion |
+| Doorway | Camera motion | 30 s after the motion that turned it on |
+| Hall | Camera motion (with Doorway) | 30 s after the motion that turned it on |
+
+Motion seen while Doorway/Hall are already on doesn't extend their 30 s, so they can't
+be held on forever by noise in the picture. If someone is still there when they go off,
+the next motion (once the picture settles) turns them on again.
 
 Switching a light changes the picture, and the camera's auto exposure keeps adjusting for
 several seconds, all of which looks like motion. So after any light switches, camera motion
@@ -186,7 +190,12 @@ Other messages:
 Details:
 
 - **Motion:** each frame is shrunk to 40×30 and compared with the previous one, about
-  5 times a second. Motion stays reported for 2 s after the last change.
+  5 times a second. Each frame is smoothed (3×3 average) so grainy noise in the dark
+  doesn't count, and its average brightness is taken away first, so the whole
+  picture brightening or darkening (auto exposure, flicker) doesn't count. A change must
+  pass the threshold in 2 comparisons in a row (`MOTION_CONFIRM_FRAMES`). Motion stays
+  reported for 2 s after the last change, and while it does, the `MOTION` line gives the
+  highest % in that time.
 - **Light level:** worked out from the camera's exposure × gain, because auto exposure
   keeps the picture itself roughly the same brightness. Use `get:brightness` to see the
   raw values when tuning.

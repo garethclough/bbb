@@ -410,7 +410,10 @@ def autoThread():
                 last_seen = now
             distance_on = (now - last_seen) < AUTO_OFF_DELAY
 
-            if not settling and camera.last_motion_time > settled_at:
+            # Motion starts the Doorway/Hall timer, but doesn't extend it while they're on:
+            # they stay on for DOORWAY_MOTION_ON_TIME from the first motion, then go off.
+            motion_lights_on = doorway_led.isOn or hall_led.isOn
+            if not settling and not motion_lights_on and camera.last_motion_time > settled_at:
                 last_real_motion = camera.last_motion_time
             motion_on = (now - last_real_motion) < DOORWAY_MOTION_ON_TIME
 
