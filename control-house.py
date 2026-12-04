@@ -1,7 +1,10 @@
 from gc import enable
 
-from flask import Flask, render_template, request, jsonify, redirect
+from flask import Flask, render_template, request, jsonify, redirect, Response
 from vl6180x_bbb import VL6180X, RANGE_ERRORS
+from collections import deque
+from datetime import datetime
+import serial
 import Adafruit_BBIO.GPIO as GPIO
 import Adafruit_BBIO.PWM as PWM
 import time
@@ -11,16 +14,16 @@ from pathlib import Path
 import subprocess
 
 
-LED_PIN_1 = "P9_14"
-LED_PIN_2 = "P9_16"
+DOORWAY_PIN = "P9_14"
+DOORWAY_PWM_PATH = Path("/sys/class/pwm/pwmchip5/pwm0")
+HALL_PIN = "P9_16"
+HALL_PWM_PATH = Path("/sys/class/pwm/pwmchip5/pwm1")
+DRIVEWAY_PIN = "P9_22"
+DRIVEWAY_PWM_PATH = Path("/sys/class/pwm/pwmchip3/pwm0")
 LEDPATH='/sys/class/leds/beaglebone:green:usr3/brightness'
 TRIGGERPATH = '/sys/class/leds/beaglebone:green:usr3/trigger'
 DELAY_ON = '/sys/class/leds/beaglebone:green:usr3/delay_on'
 DELAY_OFF = '/sys/class/leds/beaglebone:green:usr3/delay_off'
-PWM_PATH_1 = Path("/sys/class/pwm/pwmchip5/pwm0")
-PWM_PATH_2 = Path("/sys/class/pwm/pwmchip5/pwm1")
-LED_PIN_3 = "P9_22"
-PWM_PATH_3 = Path("/sys/class/pwm/pwmchip3/pwm0")
 PERIOD = 1000000  # 1 kHz
 TEMP_SENSOR_GPIO = "P8_11"
 
@@ -29,6 +32,11 @@ MODE_AUTO = "auto"
 DEFAULT_THRESHOLD_MM = 100   # lights on when something is closer than this
 AUTO_OFF_DELAY = 5.0         # seconds lights stay on after the target leaves
 AUTO_POLL_INTERVAL = 0.2     # seconds between sensor reads in auto mode
+
+CAMERA_PORT = "/dev/ttyUSB0"
+CAMERA_BAUD = 115200         # must match Serial.begin() in esp32-cam.ino
+CAMERA_KEEP = 10             # number of recent images held in memory
+CAMERA_INTERVAL = 1.0        # seconds between captures
 
 class LED:
     def __init__(self, id, name, pwm_path, pin):
@@ -124,6 +132,123 @@ class DistanceSensor:
             result["error"] = RANGE_ERRORS.get(status, f"status {status}")
         return result, 200
 
+class ESP32Camera:
+    """ESP32-CAM on USB serial. A background thread keeps capturing images
+    (get:image:motion) and holds the most recent ones in memory."""
+
+    TIMEOUT = 10
+
+    def __init__(self, port=CAMERA_PORT, baud=CAMERA_BAUD, keep=CAMERA_KEEP,
+                 interval=CAMERA_INTERVAL, motion=True):
+        self.port = port
+        self.baud = baud
+        self.interval = interval
+        self.motion = motion
+        self.ser = None
+        self.images = deque(maxlen=keep)  # newest last: dicts with jpeg, time, motion
+        self.last_error = None
+        self.lock = threading.Lock()
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def latest(self):
+        """Newest image dict, or None if nothing captured yet."""
+        with self.lock:
+            return self.images[-1] if self.images else None
+
+    def _connect(self):
+        ser = serial.Serial()
+        ser.port = self.port
+        ser.baudrate = self.baud
+        ser.timeout = self.TIMEOUT
+        # On the ESP32-CAM-MB adapter, RTS/DTR drive EN/IO0. Keep them released
+        # so opening the port doesn't reset the board or hold it in reset.
+        ser.dtr = False
+        ser.rts = False
+        ser.open()
+        time.sleep(2)  # let the board finish booting if it did reset
+        ser.reset_input_buffer()
+        self.ser = ser
+
+    def _disconnect(self):
+        if self.ser is not None:
+            try:
+                self.ser.close()
+            except Exception:
+                pass
+            self.ser = None
+
+    def _readline(self):
+        return self.ser.readline().decode("ascii", errors="replace").strip()
+
+    def capture(self):
+        """Request one frame. Returns (jpeg_bytes, motion) where motion is a dict
+        {"active": bool, "percent": float}, or None when motion reporting is off.
+        Raises on failure."""
+        ser = self.ser
+        ser.reset_input_buffer()
+        ser.write(b"get:image:motion\n" if self.motion else b"get:image\n")
+        ser.flush()
+
+        motion = None
+        deadline = time.time() + self.TIMEOUT
+        while True:
+            line = self._readline()
+            if line.startswith("IMAGE_START,"):
+                break
+            if line.startswith("MOTION,"):
+                # MOTION,<0|1>,<changed %>,<ms since last motion>
+                parts = line.split(",")
+                motion = {"active": parts[1] == "1", "percent": float(parts[2])}
+            elif line.startswith("ERROR"):
+                raise RuntimeError(f"ESP32 reported {line}")
+            if time.time() > deadline:
+                raise TimeoutError("No IMAGE_START from ESP32")
+
+        size = int(line.split(",")[1])
+        data = bytearray()
+        while len(data) < size:
+            chunk = ser.read(size - len(data))
+            if not chunk:
+                raise TimeoutError("Image reception timed out")
+            data.extend(chunk)
+
+        # The sketch sends "\nIMAGE_END\r\n" - skip the blank line first
+        end_marker = ""
+        while not end_marker:
+            raw = ser.readline()
+            if not raw:
+                break
+            end_marker = raw.decode("ascii", errors="replace").strip()
+        if end_marker != "IMAGE_END":
+            raise RuntimeError(f"Unexpected end marker {end_marker!r}")
+
+        return bytes(data), motion
+
+    def _run(self):
+        while True:
+            start = time.time()
+            try:
+                if self.ser is None:
+                    self._connect()
+                jpeg, motion = self.capture()
+                with self.lock:
+                    self.images.append({"jpeg": jpeg, "time": datetime.now(), "motion": motion})
+                self.last_error = None
+            except serial.SerialException as e:
+                # Port missing or unplugged: reconnect on the next pass
+                self.last_error = str(e)
+                self._disconnect()
+                time.sleep(5)
+            except Exception as e:
+                # Bad frame: drop anything half-received and carry on
+                self.last_error = str(e)
+                if self.ser is not None:
+                    time.sleep(0.2)
+                    self.ser.reset_input_buffer()
+            time.sleep(max(0.0, self.interval - (time.time() - start)))
+
 app = Flask(__name__)
 threadRunning = False
 mode = MODE_MANUAL
@@ -131,32 +256,19 @@ threshold_mm = DEFAULT_THRESHOLD_MM
 
 SETTINGS_FILE = Path(__file__).with_name("settings.json")
 
-led1 = LED("led1", "LED 1", PWM_PATH_1, LED_PIN_1)
-led2 = LED("led2", "LED 2", PWM_PATH_2, LED_PIN_2)
-led3 = LED("led3", "LED 3", PWM_PATH_3, LED_PIN_3)
+doorway_led = LED("doorway", "Doorway", DOORWAY_PWM_PATH, DOORWAY_PIN)
+hall_led = LED("hall", "Hall", HALL_PWM_PATH, HALL_PIN)
+driveway_led = LED("driveway", "Driveway", DRIVEWAY_PWM_PATH, DRIVEWAY_PIN)
 
-leds = [led1, led2, led3]
+# Old IDs that may still be in settings.json from before the rename
+LEGACY_LED_IDS = {"led1": "doorway", "led2": "hall", "led3": "driveway"}
+
+leds = [doorway_led, hall_led, driveway_led]
 
 distance_sensor = DistanceSensor("vl6180x", "Distance Sensor", bus_num=2)
 
-def readTemperature():
-    """Read temperature from the TMP36 sensor connected to TEMP_SENSOR_GPIO."""
-    try:
-        # Use the 'cat' command to read the raw value from the ADC
-        result = subprocess.run(
-            ["cat", f"/sys/bus/iio/devices/iio:device0/in_voltage{TEMP_SENSOR_GPIO[-2:]}_raw"],
-            capture_output=True, text=True, check=True
-        )
-        raw_value = int(result.stdout.strip())
-        # Convert raw ADC value to voltage (assuming 1.8V reference and 12-bit ADC)
-        voltage = (raw_value / 4095.0) * 1.8
-        # Convert voltage to temperature in Celsius for TMP36
-        temperature_c = (voltage - 0.5) * 100.0
-        return temperature_c
-    except Exception as e:
-        print(f"Error reading temperature: {e}")
-        return None
-
+camera = ESP32Camera()
+camera.start()
 
 def loadSettings():
     global mode, threshold_mm
@@ -172,8 +284,9 @@ def loadSettings():
         if isinstance(settings.get("led"), list):
             for setting_led in settings["led"]:
                 if "id" in setting_led:
+                    setting_id = LEGACY_LED_IDS.get(setting_led["id"], setting_led["id"])
                     for led in leds:
-                        if led.id == setting_led["id"] and "brightness" in setting_led:
+                        if led.id == setting_id and "brightness" in setting_led:
                             led.brightness = setting_led["brightness"]
 
         return settings
@@ -245,6 +358,32 @@ def handleMode():
 def handleSensor():
     reading, status_code = distance_sensor.read()
     return jsonify(reading), status_code
+
+@app.route("/status", methods=['GET'])
+def handleStatus():
+    """Current mode and LED states, polled by the web page."""
+    return jsonify({
+        "mode": mode,
+        "threshold_mm": threshold_mm,
+        "flashing": threadRunning,
+        "leds": [
+            {"id": led.id, "name": led.name, "brightness": led.brightness, "on": led.isOn}
+            for led in leds
+        ],
+    })
+
+@app.route("/camera/latest", methods=['GET'])
+def handleCameraLatest():
+    image = camera.latest()
+    if image is None:
+        return jsonify({"ok": False, "error": camera.last_error or "No image captured yet"}), 503
+    response = Response(image["jpeg"], mimetype="image/jpeg")
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Captured-At"] = image["time"].isoformat()
+    if image["motion"] is not None:
+        response.headers["X-Motion"] = "1" if image["motion"]["active"] else "0"
+        response.headers["X-Motion-Percent"] = f'{image["motion"]["percent"]:.1f}'
+    return response
 
 @app.route("/",methods=['GET','POST'])
 def handleRoute():

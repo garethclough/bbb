@@ -1,149 +1,339 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Control House</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='bootstrap.min.css') }}">
+    <script>
+        // Follow the OS light/dark setting
+        document.documentElement.setAttribute("data-bs-theme",
+            window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    </script>
+    <style>
+        .distance-value { font-size: 3rem; font-weight: 300; line-height: 1; }
+        .cam-frame { background: #111; }
+        .cam-frame img { object-fit: contain; }
+        .led-dot { display: inline-block; width: .75rem; height: .75rem; border-radius: 50%;
+                   background: var(--bs-secondary-bg); border: 1px solid var(--bs-border-color); }
+        .led-dot.on { background: #ffc107; border-color: #ffc107; box-shadow: 0 0 .5rem #ffc107; }
+    </style>
+</head>
+<body class="bg-body-tertiary">
 
-<h3>Mode</h3>
-<form method="POST" action="/mode">
-    <label>
-        <input type="radio" name="mode" value="manual" {% if mode == 'manual' %}checked{% endif %}>
-        Manual
-    </label>
-    <label>
-        <input type="radio" name="mode" value="auto" {% if mode == 'auto' %}checked{% endif %}>
-        Automatic
-    </label>
-    <br><br>
-    <label>
-        Turn lights on when closer than
-        <input type="number" name="threshold_mm" min="0" max="255" value="{{ threshold_mm }}"> mm
-    </label>
-    <br><br>
-    <button type="submit">Save mode</button>
-</form>
-{% if mode == 'auto' %}
-    <p><em>Automatic mode: lights are controlled by the distance sensor. ON/OFF/FLASH are disabled.</em></p>
-{% endif %}
+<nav class="navbar bg-body border-bottom mb-4">
+    <div class="container">
+        <span class="navbar-brand fw-semibold">Control House</span>
+        <span id="mode-badge" class="badge {% if mode == 'auto' %}text-bg-primary{% else %}text-bg-secondary{% endif %}">
+            {{ 'Automatic' if mode == 'auto' else 'Manual' }}
+        </span>
+    </div>
+</nav>
 
-<hr>
+<div class="container pb-5">
 
-<h3>Light Controls</h3>
-{% for led in leds %}
-    <h4>LED {{ led.name }}</h4>
+    <!-- Errors from actions show here -->
+    <div id="alert" class="alert alert-danger d-none" role="alert"></div>
 
-    <form method="POST" action="/">
-        <input type="hidden" name="led_id" value="{{ led.id }}">
-        <input type="submit" value="ON" name="action" {% if mode == 'auto' %}disabled{% endif %}>
-        <input type="submit" value="OFF" name="action" {% if mode == 'auto' %}disabled{% endif %}>
-        <input type="submit" value="FLASH" name="action" {% if mode == 'auto' %}disabled{% endif %}>
+    <div class="row g-4">
 
-        <br><br>
+        <!-- Camera -->
+        <div class="col-lg-7">
+            <div class="card h-100 shadow-sm">
+                <div class="card-header d-flex align-items-center gap-2">
+                    <strong class="me-auto">Camera</strong>
+                    <span id="cam-motion" class="badge text-bg-secondary">--</span>
+                    <button type="button" id="cam-toggle" class="btn btn-sm btn-outline-secondary">Pause</button>
+                </div>
+                <div class="ratio ratio-4x3 cam-frame">
+                    <img id="cam-image" alt="ESP32 camera image" class="d-none">
+                </div>
+                <div class="card-footer small text-body-secondary" id="cam-status">Loading...</div>
+            </div>
+        </div>
 
-        <input type="range"
-               name="brightness"
-               min="0"
-               max="100"
-               value="{{ led.brightness }}"
-               oninput="this.nextElementSibling.value=this.value">
+        <div class="col-lg-5 d-flex flex-column gap-4">
 
-        <output>{{ led.brightness }}</output>
+            <!-- Mode -->
+            <div class="card shadow-sm">
+                <div class="card-header"><strong>Mode</strong></div>
+                <div class="card-body">
+                    <form id="mode-form" method="POST" action="/mode">
+                        <div class="btn-group w-100 mb-3" role="group" aria-label="Mode">
+                            <input type="radio" class="btn-check" name="mode" id="mode-manual" value="manual"
+                                   {% if mode == 'manual' %}checked{% endif %}>
+                            <label class="btn btn-outline-primary" for="mode-manual">Manual</label>
+                            <input type="radio" class="btn-check" name="mode" id="mode-auto" value="auto"
+                                   {% if mode == 'auto' %}checked{% endif %}>
+                            <label class="btn btn-outline-primary" for="mode-auto">Automatic</label>
+                        </div>
+                        <label for="threshold" class="form-label">Turn lights on when closer than</label>
+                        <div class="input-group">
+                            <input type="number" class="form-control" id="threshold" name="threshold_mm"
+                                   min="0" max="255" value="{{ threshold_mm }}">
+                            <span class="input-group-text">mm</span>
+                        </div>
+                    </form>
+                    <p id="auto-note" class="small text-body-secondary mt-3 mb-0 {% if mode != 'auto' %}d-none{% endif %}">
+                        Lights are controlled by the distance sensor. Manual buttons are disabled.
+                    </p>
+                </div>
+            </div>
 
-        <button type="submit" name="action" value="brightness">
-            Set brightness
-        </button>
-    </form>
+            <!-- Distance -->
+            <div class="card shadow-sm">
+                <div class="card-header d-flex align-items-center">
+                    <strong class="me-auto">Distance</strong>
+                    <span id="distance-badge" class="badge text-bg-secondary d-none">In range</span>
+                </div>
+                <div class="card-body">
+                    <div class="d-flex align-items-baseline gap-2 mb-3">
+                        <span id="distance" class="distance-value">--</span>
+                        <span class="text-body-secondary">mm</span>
+                    </div>
+                    <div class="progress" role="progressbar" aria-label="Distance" style="height: .5rem;">
+                        <div id="distance-bar" class="progress-bar" style="width: 0%"></div>
+                    </div>
+                    <div id="distance-error" class="small text-danger mt-2"></div>
+                </div>
+            </div>
 
-    <hr>
-{% endfor %}
+        </div>
+    </div>
 
-<h3>Distance Sensor</h3>
-<p>Distance: <strong id="distance">--</strong></p>
-<p id="distance-error" style="color: #b00;"></p>
+    <!-- Lights -->
+    <h5 class="mt-5 mb-3">Lights</h5>
+    <div class="row g-4">
+        {% for led in leds %}
+        <div class="col-md-4">
+            <div class="card h-100 shadow-sm led-card" data-led-id="{{ led.id }}">
+                <div class="card-header d-flex align-items-center gap-2">
+                    <span class="led-dot {% if led.isOn %}on{% endif %}"></span>
+                    <strong class="me-auto">{{ led.name }}</strong>
+                    <span class="led-state small text-body-secondary">{{ 'On' if led.isOn else 'Off' }}</span>
+                </div>
+                <div class="card-body">
+                    <div class="btn-group w-100 mb-4" role="group">
+                        <button type="button" class="btn btn-success led-action" data-action="ON"
+                                {% if mode == 'auto' %}disabled{% endif %}>On</button>
+                        <button type="button" class="btn btn-secondary led-action" data-action="OFF"
+                                {% if mode == 'auto' %}disabled{% endif %}>Off</button>
+                        <button type="button" class="btn btn-warning led-action" data-action="FLASH"
+                                {% if mode == 'auto' %}disabled{% endif %}>Flash</button>
+                    </div>
+                    <label class="form-label d-flex justify-content-between">
+                        <span>Brightness</span>
+                        <span class="led-brightness-value">{{ led.brightness|int }}%</span>
+                    </label>
+                    <input type="range" class="form-range led-brightness" min="0" max="100"
+                           value="{{ led.brightness }}">
+                </div>
+            </div>
+        </div>
+        {% endfor %}
+    </div>
+</div>
 
 <script>
+    // ---------- Helpers ----------
+    const alertEl = document.getElementById("alert");
+    let alertTimer = null;
+
+    function showError(message) {
+        alertEl.textContent = message;
+        alertEl.classList.remove("d-none");
+        clearTimeout(alertTimer);
+        alertTimer = setTimeout(() => alertEl.classList.add("d-none"), 5000);
+    }
+
+    async function post(url, data) {
+        const response = await fetch(url, { method: "POST", body: new URLSearchParams(data) });
+        if (!response.ok) {
+            throw new Error((await response.text()) || response.statusText);
+        }
+    }
+
+    // ---------- Mode ----------
+    const modeForm = document.getElementById("mode-form");
+    const thresholdEl = document.getElementById("threshold");
+    let thresholdMm = Number(thresholdEl.value);
+
+    async function saveMode() {
+        const mode = modeForm.querySelector("input[name=mode]:checked").value;
+        try {
+            await post("/mode", { mode: mode, threshold_mm: thresholdEl.value });
+            refreshStatus();
+        } catch (e) {
+            showError(e.message);
+        }
+    }
+
+    modeForm.querySelectorAll("input[name=mode]").forEach(r => r.addEventListener("change", saveMode));
+    thresholdEl.addEventListener("change", saveMode);
+    modeForm.addEventListener("submit", e => { e.preventDefault(); saveMode(); });
+
+    // ---------- Lights ----------
+    document.querySelectorAll(".led-card").forEach(card => {
+        const ledId = card.dataset.ledId;
+        const slider = card.querySelector(".led-brightness");
+        const valueEl = card.querySelector(".led-brightness-value");
+
+        card.querySelectorAll(".led-action").forEach(button => {
+            button.addEventListener("click", async () => {
+                try {
+                    await post("/", { led_id: ledId, action: button.dataset.action, brightness: slider.value });
+                    refreshStatus();
+                } catch (e) {
+                    showError(e.message);
+                }
+            });
+        });
+
+        slider.addEventListener("input", () => { valueEl.textContent = slider.value + "%"; });
+        slider.addEventListener("change", async () => {
+            try {
+                await post("/", { led_id: ledId, action: "brightness", brightness: slider.value });
+            } catch (e) {
+                showError(e.message);
+            }
+        });
+    });
+
+    // ---------- Status (mode + LEDs) ----------
+    const modeBadge = document.getElementById("mode-badge");
+    const autoNote = document.getElementById("auto-note");
+
+    async function refreshStatus() {
+        try {
+            const status = await (await fetch("/status", { cache: "no-store" })).json();
+            const auto = status.mode === "auto";
+
+            modeBadge.textContent = auto ? "Automatic" : "Manual";
+            modeBadge.className = "badge " + (auto ? "text-bg-primary" : "text-bg-secondary");
+            autoNote.classList.toggle("d-none", !auto);
+            document.getElementById(auto ? "mode-auto" : "mode-manual").checked = true;
+            if (document.activeElement !== thresholdEl) thresholdEl.value = status.threshold_mm;
+            thresholdMm = status.threshold_mm;
+
+            status.leds.forEach(led => {
+                const card = document.querySelector(`.led-card[data-led-id="${led.id}"]`);
+                if (!card) return;
+                card.querySelector(".led-dot").classList.toggle("on", led.on);
+                card.querySelector(".led-state").textContent = led.on ? "On" : "Off";
+                card.querySelectorAll(".led-action").forEach(b => { b.disabled = auto; });
+                const slider = card.querySelector(".led-brightness");
+                if (document.activeElement !== slider) {
+                    slider.value = led.brightness;
+                    card.querySelector(".led-brightness-value").textContent = Math.round(led.brightness) + "%";
+                }
+            });
+        } catch (e) {
+            // Server unreachable - the distance/camera cards already show this
+        }
+    }
+
+    setInterval(refreshStatus, 1000);
+
+    // ---------- Distance ----------
     const distanceEl = document.getElementById("distance");
-    const errorEl = document.getElementById("distance-error");
+    const distanceBar = document.getElementById("distance-bar");
+    const distanceBadge = document.getElementById("distance-badge");
+    const distanceErrorEl = document.getElementById("distance-error");
 
     async function updateDistance() {
         try {
-            const response = await fetch("/sensor");
-            const data = await response.json();
+            const data = await (await fetch("/sensor", { cache: "no-store" })).json();
             if (data.ok) {
-                distanceEl.textContent = data.distance_mm + " mm";
-                errorEl.textContent = "";
+                const mm = data.distance_mm;
+                const inRange = mm < thresholdMm;
+                distanceEl.textContent = mm;
+                distanceBar.style.width = Math.min(100, mm / 255 * 100) + "%";
+                distanceBar.className = "progress-bar" + (inRange ? " bg-success" : "");
+                distanceBadge.className = "badge text-bg-success" + (inRange ? "" : " d-none");
+                distanceErrorEl.textContent = "";
             } else {
                 distanceEl.textContent = "--";
-                errorEl.textContent = data.error || "Reading failed";
+                distanceBar.style.width = "0%";
+                distanceBadge.classList.add("d-none");
+                distanceErrorEl.textContent = data.error || "Reading failed";
             }
         } catch (e) {
             distanceEl.textContent = "--";
-            errorEl.textContent = "Cannot reach server";
+            distanceErrorEl.textContent = "Cannot reach server";
         }
         // Schedule the next poll only after this one finishes, so slow reads don't pile up
         setTimeout(updateDistance, 1000);
     }
 
     updateDistance();
-</script>
 
-<hr>
-
-<h3>ESP32 Camera</h3>
-<label>
-    ESP32 IP address
-    <input type="text" id="cam-ip" placeholder="192.168.1.50">
-</label>
-<button type="button" id="cam-connect">Connect</button>
-<button type="button" id="cam-stop">Stop</button>
-<p>Status: <span id="cam-status">Not connected</span></p>
-<img id="cam-image" alt="ESP32 camera image" style="max-width: 640px; width: 100%; display: none;">
-
-<script>
-    const camIpEl = document.getElementById("cam-ip");
+    // ---------- Camera ----------
     const camStatusEl = document.getElementById("cam-status");
     const camImageEl = document.getElementById("cam-image");
-    let camIp = null;
+    const camToggleEl = document.getElementById("cam-toggle");
+    const camMotionEl = document.getElementById("cam-motion");
+    let camRunning = true;
     let camTimer = null;
+    let camObjectUrl = null;
+    let camLoop = 0;  // bumped on pause/resume so only one polling loop survives
 
-    // Remember the last IP used
-    try { camIpEl.value = localStorage.getItem("esp32CamIp") || ""; } catch (e) {}
-
-    function scheduleNextCapture() {
-        if (camIp) camTimer = setTimeout(fetchCapture, 1000);
+    function setCamStatus(text, isError) {
+        camStatusEl.textContent = text;
+        camStatusEl.classList.toggle("text-danger", !!isError);
+        camStatusEl.classList.toggle("text-body-secondary", !isError);
     }
 
-    function fetchCapture() {
-        if (!camIp) return;
-        const img = new Image();
-        img.onload = () => {
-            camImageEl.src = img.src;
-            camImageEl.style.display = "block";
-            camStatusEl.textContent = "Connected (last update " + new Date().toLocaleTimeString() + ")";
-            camStatusEl.style.color = "";
-            scheduleNextCapture();
-        };
-        img.onerror = () => {
-            camStatusEl.textContent = "Cannot reach camera at " + camIp;
-            camStatusEl.style.color = "#b00";
-            scheduleNextCapture();
-        };
-        // Timestamp query avoids the browser serving a cached image
-        img.src = "http://" + camIp + "/capture?t=" + Date.now();
-    }
+    async function updateCamera(loop) {
+        try {
+            // Timestamp query avoids the browser serving a cached image
+            const response = await fetch("/camera/latest?t=" + Date.now(), { cache: "no-store" });
+            if (loop !== camLoop) return;  // paused or restarted while waiting
+            if (response.ok) {
+                const blob = await response.blob();
+                const url = URL.createObjectURL(blob);
+                camImageEl.src = url;
+                camImageEl.classList.remove("d-none");
+                if (camObjectUrl) URL.revokeObjectURL(camObjectUrl);  // free the previous image
+                camObjectUrl = url;
 
-    document.getElementById("cam-connect").addEventListener("click", () => {
-        const ip = camIpEl.value.trim();
-        if (!ip) {
-            camStatusEl.textContent = "Enter an IP address";
-            return;
+                const capturedAt = response.headers.get("X-Captured-At");
+                const motion = response.headers.get("X-Motion");
+                const motionPercent = response.headers.get("X-Motion-Percent");
+
+                if (motion === null) {
+                    camMotionEl.textContent = "Motion not reported";
+                    camMotionEl.className = "badge text-bg-secondary";
+                } else {
+                    camMotionEl.textContent = (motion === "1" ? "Motion" : "No motion") +
+                        (motionPercent !== null ? " · " + motionPercent + "%" : "");
+                    camMotionEl.className = "badge " + (motion === "1" ? "text-bg-danger" : "text-bg-secondary");
+                }
+                setCamStatus("Captured " + (capturedAt ? new Date(capturedAt).toLocaleTimeString() : "?"));
+            } else {
+                let error = "Camera unavailable";
+                try { error = (await response.json()).error || error; } catch (e) {}
+                setCamStatus(error, true);
+            }
+        } catch (e) {
+            setCamStatus("Cannot reach server", true);
         }
+        // Schedule the next poll only after this one finishes, so slow requests don't pile up
+        if (camRunning && loop === camLoop) camTimer = setTimeout(() => updateCamera(loop), 1000);
+    }
+
+    camToggleEl.addEventListener("click", () => {
+        camRunning = !camRunning;
+        camToggleEl.textContent = camRunning ? "Pause" : "Resume";
         clearTimeout(camTimer);
-        camIp = ip;
-        try { localStorage.setItem("esp32CamIp", ip); } catch (e) {}
-        camStatusEl.textContent = "Connecting...";
-        fetchCapture();
+        camLoop++;
+        if (camRunning) {
+            updateCamera(camLoop);
+        } else {
+            setCamStatus("Paused");
+        }
     });
 
-    document.getElementById("cam-stop").addEventListener("click", () => {
-        camIp = null;
-        clearTimeout(camTimer);
-        camStatusEl.textContent = "Stopped";
-        camStatusEl.style.color = "";
-    });
+    updateCamera(camLoop);
 </script>
+</body>
+</html>

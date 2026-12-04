@@ -1,17 +1,34 @@
 /*
+*  Board: esp32 2.0.17
 *  Use Board: AI Thinker ESP32-CAM
 *
 *  Serial: 115200
+*
+*  Serial commands:
+*    get:camera        camera status
+*    get:image         JPEG:  IMAGE_START,<len>\n <jpeg> \nIMAGE_END
+*    get:motion        MOTION,<0|1>,<changed %>,<ms since last motion or -1>
+*    get:image:motion  MOTION line, then a JPEG (same format as get:image)
+*    reset             reboot now (prints RESETTING, then BOOT,SOFTWARE after restart)
+*    test:watchdog     hang on purpose; the watchdog should reboot it (BOOT,TASK_WATCHDOG)
+*
+*  On every start the board prints BOOT,<reason>, e.g. POWER_ON, SOFTWARE, TASK_WATCHDOG.
 */
 
 
 #include "esp_camera.h"
-#include <WiFi.h>
-#include <WebServer.h>
-#include "secrets.h"  // copy secrets.example.h to secrets.h and set your Wi-Fi credentials
+#include "img_converters.h"
+#include "esp_task_wdt.h"
 
-String ssid = WIFI_SSID;
-String password = WIFI_PASSWORD;
+// Watchdog: reboot if loop() stops running for this long, or the camera keeps failing
+#define WDT_TIMEOUT_S          10
+#define MAX_CAPTURE_FAILURES   5     // consecutive failed captures before rebooting
+
+// Motion detection: frames are decoded at 1/8 scale (QVGA -> 40x30) and compared
+#define MOTION_CHECK_MS        200   // how often to compare frames
+#define MOTION_PIXEL_THRESHOLD 25    // brightness change (0-255) for a pixel to count as changed
+#define MOTION_PERCENT         5.0   // % of pixels that must change to count as motion
+#define MOTION_HOLD_MS         2000  // report motion for this long after the last change
 
 // AI Thinker ESP32-CAM pin configuration
 #define PWDN_GPIO_NUM     32
@@ -33,82 +50,164 @@ String password = WIFI_PASSWORD;
 #define HREF_GPIO_NUM     23
 #define PCLK_GPIO_NUM     22
 
-WebServer server(80);
 bool cameraReady = false;
+int captureFailures = 0;
 
-void handleCapture() {
-    camera_fb_t * fb = esp_camera_fb_get();
+// esp_camera_fb_get() wrapper: reboots after MAX_CAPTURE_FAILURES failures in a row,
+// since a stuck camera usually needs a full restart to recover.
+camera_fb_t *grabFrame() {
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (fb) {
+        captureFailures = 0;
+        return fb;
+    }
+    if (++captureFailures >= MAX_CAPTURE_FAILURES) {
+        Serial.println("ERROR,CAMERA_STUCK_RESTARTING");
+        Serial.flush();
+        ESP.restart();
+    }
+    return nullptr;
+}
+
+const char *resetReasonName(esp_reset_reason_t reason) {
+    switch (reason) {
+        case ESP_RST_POWERON:  return "POWER_ON";
+        case ESP_RST_SW:       return "SOFTWARE";   // ESP.restart(), e.g. camera stuck
+        case ESP_RST_PANIC:    return "PANIC";
+        case ESP_RST_INT_WDT:  return "INTERRUPT_WATCHDOG";
+        case ESP_RST_TASK_WDT: return "TASK_WATCHDOG";
+        case ESP_RST_WDT:      return "OTHER_WATCHDOG";
+        case ESP_RST_BROWNOUT: return "BROWNOUT";
+        case ESP_RST_EXT:      return "EXTERNAL";
+        default:               return "OTHER";
+    }
+}
+
+void startWatchdog() {
+#if ESP_IDF_VERSION_MAJOR >= 5
+    // esp32 core 3.x
+    esp_task_wdt_config_t wdtConfig = {
+        .timeout_ms = WDT_TIMEOUT_S * 1000,
+        .idle_core_mask = 0,
+        .trigger_panic = true,
+    };
+    esp_task_wdt_reconfigure(&wdtConfig);
+#else
+    // esp32 core 2.x
+    esp_task_wdt_init(WDT_TIMEOUT_S, true);  // true = reboot when it fires
+#endif
+    esp_task_wdt_add(NULL);  // watch the loop() task
+}
+
+void getImage() {
+    camera_fb_t *fb = grabFrame();
 
     if (!fb) {
-        server.send(500, "text/plain", "Camera capture failed");
+        Serial.println("ERROR,CAMERA_CAPTURE_FAILED");
         return;
     }
 
-    server.sendHeader("Access-Control-Allow-Origin", "*");
-    server.sendHeader("Cache-Control", "no-store");
-    server.sendHeader("Content-Disposition", "inline; filename=capture.jpg");
+    // Send image header with JPEG size
+    Serial.printf("IMAGE_START,%u\n", fb->len);
 
-    server.setContentLength(fb->len);
-    server.send(200, "image/jpeg", "");
+    // Send JPEG binary data
+    Serial.write(fb->buf, fb->len);
 
-    WiFiClient client = server.client();
-    client.write(fb->buf, fb->len);
+    // Send completion marker
+    Serial.println("\nIMAGE_END");
 
+    // Release camera frame buffer
     esp_camera_fb_return(fb);
 }
 
-void handleRoot() {
-    server.send(200, "text/html",
-        "<html><body>"
-        "<h2>ESP32-CAM</h2>"
-        "<img src='/capture' width='640'>"
-        "<p><a href='/capture'>Capture image</a></p>"
-        "</body></html>");
-}
+// ---------- Motion detection ----------
 
-void printWifiStatus() {
+#define MOTION_MAX_PIXELS (80 * 60)  // enough for VGA at 1/8 scale
 
-    Serial.println("\n========== WIFI STATUS ==========");
+uint8_t prevFrame[MOTION_MAX_PIXELS];
+uint8_t rgb565Buf[MOTION_MAX_PIXELS * 2];
+size_t prevPixels = 0;               // 0 = no reference frame yet
+float lastChangedPercent = 0;
+unsigned long lastMotionMs = 0;
+bool motionSeen = false;
+unsigned long lastMotionCheck = 0;
 
-    if (WiFi.status() == WL_CONNECTED) {
-
-        Serial.println("Status       : Connected");
-        Serial.print("SSID         : ");
-        Serial.println(WiFi.SSID());
-
-        Serial.print("IP Address   : ");
-        Serial.println(WiFi.localIP());
-
-        Serial.print("Gateway      : ");
-        Serial.println(WiFi.gatewayIP());
-
-        Serial.print("Subnet Mask  : ");
-        Serial.println(WiFi.subnetMask());
-
-        Serial.print("DNS 1        : ");
-        Serial.println(WiFi.dnsIP(0));
-
-        Serial.print("DNS 2        : ");
-        Serial.println(WiFi.dnsIP(1));
-
-        Serial.print("MAC Address  : ");
-        Serial.println(WiFi.macAddress());
-
-        Serial.print("WiFi Channel : ");
-        Serial.println(WiFi.channel());
-
-        Serial.print("Signal (RSSI): ");
-        Serial.print(WiFi.RSSI());
-        Serial.println(" dBm");
-
-    } else {
-
-        Serial.println("Status       : Disconnected");
-        Serial.print("WiFi Status  : ");
-        Serial.println(WiFi.status());
+// Compare a JPEG frame with the previous one; updates the motion state.
+void checkMotion(camera_fb_t *fb) {
+    size_t w = fb->width / 8;
+    size_t h = fb->height / 8;
+    size_t pixels = w * h;
+    if (pixels == 0 || pixels > MOTION_MAX_PIXELS) {
+        return;
+    }
+    if (!jpg2rgb565(fb->buf, fb->len, rgb565Buf, JPG_SCALE_8X)) {
+        return;
     }
 
-    Serial.println("=================================");
+    size_t changed = 0;
+    for (size_t i = 0; i < pixels; i++) {
+        // RGB565, high byte first -> approximate brightness 0-255
+        uint16_t c = (rgb565Buf[2 * i] << 8) | rgb565Buf[2 * i + 1];
+        uint8_t r = (c >> 11) << 3;
+        uint8_t g = ((c >> 5) & 0x3F) << 2;
+        uint8_t b = (c & 0x1F) << 3;
+        uint8_t gray = (r * 77 + g * 150 + b * 29) >> 8;
+
+        if (prevPixels == pixels && abs((int)gray - (int)prevFrame[i]) > MOTION_PIXEL_THRESHOLD) {
+            changed++;
+        }
+        prevFrame[i] = gray;
+    }
+
+    if (prevPixels == pixels) {
+        lastChangedPercent = changed * 100.0f / pixels;
+        if (lastChangedPercent >= MOTION_PERCENT) {
+            lastMotionMs = millis();
+            motionSeen = true;
+        }
+    }
+    prevPixels = pixels;
+}
+
+void updateMotion() {
+    if (!cameraReady || millis() - lastMotionCheck < MOTION_CHECK_MS) {
+        return;
+    }
+    lastMotionCheck = millis();
+
+    camera_fb_t *fb = grabFrame();
+    if (!fb) {
+        return;
+    }
+    checkMotion(fb);
+    esp_camera_fb_return(fb);
+}
+
+bool motionActive() {
+    return motionSeen && millis() - lastMotionMs < MOTION_HOLD_MS;
+}
+
+// Prints: MOTION,<0|1>,<changed %>,<ms since last motion or -1>
+void printMotion() {
+    long since = motionSeen ? (long)(millis() - lastMotionMs) : -1;
+    Serial.printf("MOTION,%d,%.1f,%ld\n", motionActive() ? 1 : 0, lastChangedPercent, since);
+}
+
+// get:image:motion - MOTION line, then the JPEG
+void getImageWithMotion() {
+    camera_fb_t *fb = grabFrame();
+    if (!fb) {
+        Serial.println("ERROR,CAMERA_CAPTURE_FAILED");
+        return;
+    }
+    checkMotion(fb);  // use this frame for motion too
+    lastMotionCheck = millis();
+
+    printMotion();
+    Serial.printf("IMAGE_START,%u\n", (unsigned)fb->len);
+    Serial.write(fb->buf, fb->len);
+    Serial.println("\nIMAGE_END");
+    esp_camera_fb_return(fb);
 }
 
 void printCameraStatus() {
@@ -146,60 +245,6 @@ void printCameraStatus() {
     Serial.println("===================================");
 }
 
-void changeWiFi(String command) {
-
-    command.remove(0, 5);  // Remove "wifi:"
-
-    int separator = command.indexOf(',');
-
-    if (separator < 0) {
-        Serial.println("Usage: wifi:SSID,PASSWORD");
-        return;
-    }
-
-    String newSSID = command.substring(0, separator);
-    String newPassword = command.substring(separator + 1);
-
-    newSSID.trim();
-
-    if (newSSID.length() == 0) {
-        Serial.println("Invalid SSID");
-        return;
-    }
-
-    Serial.println("Changing WiFi network...");
-
-    WiFi.disconnect(true);
-    delay(500);
-
-    ssid = newSSID;
-    password = newPassword;
-
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(ssid.c_str(), password.c_str());
-
-    Serial.print("Connecting to ");
-    Serial.println(ssid);
-
-    unsigned long start = millis();
-
-    while (WiFi.status() != WL_CONNECTED &&
-           millis() - start < 20000) {
-        delay(500);
-        Serial.print(".");
-    }
-
-    Serial.println();
-
-    if (WiFi.status() == WL_CONNECTED) {
-        Serial.println("WiFi connected!");
-        Serial.print("IP address: ");
-        Serial.println(WiFi.localIP());
-    } else {
-        Serial.println("WiFi connection failed!");
-    }
-}
-
 void handleSerial() {
 
     if (Serial.available()) {
@@ -207,57 +252,36 @@ void handleSerial() {
         String command = Serial.readStringUntil('\n');
         command.trim();
 
-        if (command == "get:status") {
-            printWifiStatus();
-        } else if (command == "get:camera") {
+        if (command == "get:camera") {
             printCameraStatus();
-        } else if (command.startsWith("wifi:")) {
-            changeWiFi(command);
+        } else if (command == "get:image") {
+            getImage();
+        } else if (command == "get:motion") {
+            printMotion();
+        } else if (command == "get:image:motion") {
+            getImageWithMotion();
+        } else if (command == "reset") {
+            Serial.println("RESETTING");
+            Serial.flush();
+            ESP.restart();  // comes back with BOOT,SOFTWARE
+        } else if (command == "test:watchdog") {
+            // Deliberately hang without feeding the watchdog. After WDT_TIMEOUT_S
+            // the board should reboot and print BOOT,TASK_WATCHDOG.
+            Serial.printf("HANGING,expect reboot in %d s\n", WDT_TIMEOUT_S);
+            Serial.flush();
+            while (true) {
+                delay(100);
+            }
         }
     }
 }
 
 void setup() {
-    bool wifiConnected = false;
-
     Serial.begin(115200);
     delay(2000);
 
-    Serial.println("\nWiFi test starting");
-
-    WiFi.mode(WIFI_STA);
-
-    Serial.println("Scanning networks...");
-
-    int n = WiFi.scanNetworks();
-
-    Serial.printf("Found %d networks\n", n);
-
-    for (int i = 0; i < n; i++) {
-        Serial.printf("%s : %d dBm\n",
-                      WiFi.SSID(i).c_str(),
-                      WiFi.RSSI(i));
-    }
-
-    Serial.println("\nConnecting...");
-
-    WiFi.begin(ssid.c_str(), password.c_str());
-
-    for (int i = 0; i < 20; i++) {
-        delay(1000);
-        Serial.printf("WiFi status: %d\n", (int)WiFi.status());
-
-        if (WiFi.status() == WL_CONNECTED) {
-            Serial.println("CONNECTED!");
-            Serial.println(WiFi.localIP());
-            wifiConnected = true;
-            break;
-        }
-    }
-
-    if (!wifiConnected) {
-        Serial.println("Connection timed out");
-    }
+    // Tells the host why the board (re)started, e.g. BOOT,TASK_WATCHDOG
+    Serial.printf("BOOT,%s\n", resetReasonName(esp_reset_reason()));
 
     camera_config_t config;
 
@@ -287,7 +311,7 @@ void setup() {
     config.xclk_freq_hz = 20000000;
     config.pixel_format = PIXFORMAT_JPEG;
 
-    config.frame_size = FRAMESIZE_VGA;
+    config.frame_size = FRAMESIZE_QVGA;  // 320x240: faster motion detection and serial transfer
     config.jpeg_quality = 12;
     config.fb_count = 1;
     config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
@@ -299,16 +323,12 @@ void setup() {
         cameraReady = true;
     }
 
-    server.on("/", handleRoot);
-    server.on("/capture", handleCapture);
-
-    server.begin();
-
-    Serial.println("Web server started");
+    startWatchdog();
 }
 
 void loop() {
-    server.handleClient();
+    esp_task_wdt_reset();  // "still alive" - if this stops for WDT_TIMEOUT_S, the board reboots
     handleSerial();
+    updateMotion();
     delay(20);
 }
