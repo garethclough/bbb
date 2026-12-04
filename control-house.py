@@ -12,6 +12,9 @@ import threading
 import json
 from pathlib import Path
 import subprocess
+import atexit
+import signal
+import sys
 
 
 DOORWAY_PIN = "P9_14"
@@ -25,13 +28,22 @@ TRIGGERPATH = '/sys/class/leds/beaglebone:green:usr3/trigger'
 DELAY_ON = '/sys/class/leds/beaglebone:green:usr3/delay_on'
 DELAY_OFF = '/sys/class/leds/beaglebone:green:usr3/delay_off'
 PERIOD = 1000000  # 1 kHz
-TEMP_SENSOR_GPIO = "P8_11"
 
 MODE_MANUAL = "manual"
 MODE_AUTO = "auto"
 DEFAULT_THRESHOLD_MM = 100   # lights on when something is closer than this
+DEFAULT_DARK_THRESHOLD = 30  # camera light level (0-255) below which it counts as dark
+DEFAULT_MOTION_PERCENT = 5.0  # % of the picture that must change to count as motion
 AUTO_OFF_DELAY = 5.0         # seconds lights stay on after the target leaves
 AUTO_POLL_INTERVAL = 0.2     # seconds between sensor reads in auto mode
+DOORWAY_MOTION_ON_TIME = 30.0  # seconds the doorway light stays on after camera motion
+# Switching a light changes the picture, and the camera's auto exposure keeps adjusting
+# for several seconds, all of which the camera reports as motion. After any light switches,
+# ignore motion until the camera reports a still picture again, or give up waiting after
+# MOTION_SETTLE_MAX (e.g. if the scene really is busy).
+MOTION_SETTLE_MIN = 1.5   # a still frame must be requested at least this long after the switch
+MOTION_SETTLE_MAX = 15.0  # stop ignoring motion after this long regardless
+CAMERA_BRIGHTNESS_STALE = 30.0  # seconds without a camera reading before assuming dark
 
 CAMERA_PORT = "/dev/ttyUSB0"
 CAMERA_BAUD = 115200         # must match Serial.begin() in esp32-cam.ino
@@ -147,6 +159,11 @@ class ESP32Camera:
         self.ser = None
         self.images = deque(maxlen=keep)  # newest last: dicts with jpeg, time, motion
         self.last_error = None
+        self.last_motion_time = 0.0  # time.time() of the last frame with motion
+        self.last_still_time = 0.0   # time.time() a frame without motion was requested
+        self.brightness = None       # average brightness 0-255 of the latest frame
+        self.brightness_time = 0.0   # time.time() when brightness was last updated
+        self.motion_percent = DEFAULT_MOTION_PERCENT  # sent to the ESP32 with every capture
         self.lock = threading.Lock()
 
     def start(self):
@@ -188,7 +205,13 @@ class ESP32Camera:
         Raises on failure."""
         ser = self.ser
         ser.reset_input_buffer()
-        ser.write(b"get:image:motion\n" if self.motion else b"get:image\n")
+        if self.motion:
+            # Send the sensitivity every time: the ESP32 forgets it when it reboots.
+            # Its MOTION_SETTINGS reply is skipped by the header loop below.
+            ser.write(f"set:motion:{self.motion_percent:.1f}\n".encode())
+            ser.write(b"get:image:motion\n")
+        else:
+            ser.write(b"get:image\n")
         ser.flush()
 
         motion = None
@@ -201,6 +224,9 @@ class ESP32Camera:
                 # MOTION,<0|1>,<changed %>,<ms since last motion>
                 parts = line.split(",")
                 motion = {"active": parts[1] == "1", "percent": float(parts[2])}
+                # 5th field (newer sketch): average brightness 0-255, -1 if unknown
+                if len(parts) > 4 and int(parts[4]) >= 0:
+                    motion["brightness"] = int(parts[4])
             elif line.startswith("ERROR"):
                 raise RuntimeError(f"ESP32 reported {line}")
             if time.time() > deadline:
@@ -235,6 +261,14 @@ class ESP32Camera:
                 jpeg, motion = self.capture()
                 with self.lock:
                     self.images.append({"jpeg": jpeg, "time": datetime.now(), "motion": motion})
+                if motion and motion["active"]:
+                    self.last_motion_time = time.time()
+                elif motion:
+                    # Use the request time: the frame was taken no earlier than this
+                    self.last_still_time = start
+                if motion and "brightness" in motion:
+                    self.brightness = motion["brightness"]
+                    self.brightness_time = time.time()
                 self.last_error = None
             except serial.SerialException as e:
                 # Port missing or unplugged: reconnect on the next pass
@@ -251,8 +285,13 @@ class ESP32Camera:
 
 app = Flask(__name__)
 threadRunning = False
+shutting_down = False
 mode = MODE_MANUAL
 threshold_mm = DEFAULT_THRESHOLD_MM
+dark_threshold = DEFAULT_DARK_THRESHOLD
+is_dark = None  # True/False, or None while waiting for the first camera light reading
+dark_brightness = None  # camera light level used for is_dark (taken with all lights off)
+auto_status = {}  # led id -> {"text": why, "off_at": time.time() it turns off or None}; auto mode only
 
 SETTINGS_FILE = Path(__file__).with_name("settings.json")
 
@@ -271,7 +310,7 @@ camera = ESP32Camera()
 camera.start()
 
 def loadSettings():
-    global mode, threshold_mm
+    global mode, threshold_mm, dark_threshold
     try:
         with open(SETTINGS_FILE, "r") as file:
             settings = json.load(file)
@@ -280,6 +319,10 @@ def loadSettings():
             mode = settings["mode"]
         if isinstance(settings.get("threshold_mm"), (int, float)):
             threshold_mm = settings["threshold_mm"]
+        if isinstance(settings.get("dark_threshold"), (int, float)):
+            dark_threshold = settings["dark_threshold"]
+        if isinstance(settings.get("motion_percent"), (int, float)):
+            camera.motion_percent = settings["motion_percent"]
 
         if isinstance(settings.get("led"), list):
             for setting_led in settings["led"]:
@@ -297,7 +340,9 @@ def loadSettings():
 
 def saveSettings():
     with open(SETTINGS_FILE, "w") as file:
-        settings_to_save = {"mode": mode, "threshold_mm": threshold_mm, "led": []}
+        settings_to_save = {"mode": mode, "threshold_mm": threshold_mm,
+                            "dark_threshold": dark_threshold,
+                            "motion_percent": camera.motion_percent, "led": []}
         for led in leds:
             settings_to_save["led"].append({
                 "id": led.id,
@@ -313,39 +358,137 @@ def setBrightness(percent):
 
 def mainThread(led):
     global threadRunning,brightness
-    while threadRunning:
+    while threadRunning and not shutting_down:
         led.turnOn()
         time.sleep(0.5)
         led.turnOff()
         time.sleep(0.5)
 
 def autoThread():
-    """Runs forever; only drives the LEDs while in automatic mode."""
+    """Runs forever; only drives the LEDs while in automatic mode.
+    Driveway light: on while something is within threshold_mm of the distance sensor.
+    Doorway and Hall lights: on for DOORWAY_MOTION_ON_TIME after the camera sees motion.
+    Lights are only on while it's dark. Darkness uses the last light reading taken with
+    all lights off, so the lights' own glow can't change it, while a new dark_threshold
+    from the web page takes effect immediately."""
+    global is_dark, dark_brightness, auto_status
+    start_time = time.time()
     last_seen = 0.0
+    last_real_motion = 0.0
+    # Treat startup like a light switch: the camera may still be adjusting (or rebooting),
+    # so wait for a still picture before trusting motion or light readings.
+    last_switch = start_time  # when a light last switched
+    settling = True           # True while the picture is still changing after a switch
+    settled_at = start_time   # only motion and light readings after this count
     while True:
-        if mode == MODE_AUTO:
+        now = time.time()
+
+        # After a switch, wait for a still frame (or MOTION_SETTLE_MAX) before trusting motion
+        if settling and (camera.last_still_time > last_switch + MOTION_SETTLE_MIN
+                         or now - last_switch > MOTION_SETTLE_MAX):
+            settling = False
+            settled_at = now
+
+        # Darkness. Our own lights brighten the picture, so only take a new reading
+        # while all lights are off and the picture has settled after the last switch.
+        if (not any(led.isOn for led in leds) and not settling
+                and camera.brightness is not None and camera.brightness_time > settled_at):
+            dark_brightness = camera.brightness
+        camera_silent = now - camera.brightness_time > CAMERA_BRIGHTNESS_STALE
+        if camera_silent and now - start_time > CAMERA_BRIGHTNESS_STALE:
+            is_dark = True  # no camera readings: assume dark so the distance sensor still works
+        elif dark_brightness is None:
+            is_dark = None  # waiting for the first reading
+        else:
+            is_dark = dark_brightness < dark_threshold  # current threshold, applies immediately
+
+        if mode == MODE_AUTO and not shutting_down:
             reading, _ = distance_sensor.read()
             now = time.time()
-            if reading["ok"] and reading["distance_mm"] < threshold_mm:
+            in_range = reading["ok"] and reading["distance_mm"] < threshold_mm
+            if in_range:
                 last_seen = now
-            should_be_on = (now - last_seen) < AUTO_OFF_DELAY
+            distance_on = (now - last_seen) < AUTO_OFF_DELAY
+
+            if not settling and camera.last_motion_time > settled_at:
+                last_real_motion = camera.last_motion_time
+            motion_on = (now - last_real_motion) < DOORWAY_MOTION_ON_TIME
+
+            statuses = {}
             for led in leds:
-                if should_be_on and not led.isOn:
-                    led.turnOn()
-                elif not should_be_on and led.isOn:
-                    led.turnOff()
+                if led is driveway_led:
+                    triggered = distance_on
+                    duration = AUTO_OFF_DELAY
+                    if in_range:
+                        reason, off_at = f"Object in range ({reading['distance_mm']} mm)", None
+                    else:
+                        reason, off_at = "Object gone", last_seen + AUTO_OFF_DELAY
+                    waiting = "Waiting for an object"
+                else:
+                    triggered = motion_on  # Doorway and Hall
+                    duration = DOORWAY_MOTION_ON_TIME
+                    reason, off_at = "Motion seen", last_real_motion + DOORWAY_MOTION_ON_TIME
+                    waiting = "Waiting for motion"
+                should_be_on = triggered and is_dark is True
+                if should_be_on != led.isOn:
+                    if should_be_on:
+                        led.turnOn()
+                    else:
+                        led.turnOff()
+                    last_switch = time.time()
+                    settling = True
+
+                if should_be_on:
+                    statuses[led.id] = {"text": reason, "off_at": off_at, "duration": duration}
+                elif triggered and is_dark is None:
+                    statuses[led.id] = {"text": "Triggered, waiting for a light reading", "off_at": None, "duration": None}
+                elif triggered:
+                    statuses[led.id] = {"text": "Triggered, but it's light", "off_at": None, "duration": None}
+                else:
+                    statuses[led.id] = {"text": waiting, "off_at": None, "duration": None}
+            auto_status = statuses
+        else:
+            auto_status = {}
         time.sleep(AUTO_POLL_INTERVAL)
 
 threading.Thread(target=autoThread, daemon=True).start()
 
+def shutdown():
+    """Turn every light off when the program exits."""
+    global shutting_down, threadRunning
+    if shutting_down:
+        return
+    shutting_down = True   # stops the auto and flash threads switching lights back on
+    threadRunning = False
+    time.sleep(AUTO_POLL_INTERVAL + 0.1)  # let a pass already in progress finish
+    for led in leds:
+        try:
+            led.turnOff()
+        except Exception as e:
+            print(f"Could not turn off {led.name}: {e}", flush=True)
+    print("All lights off", flush=True)
+
+def handleExitSignal(signum, frame):
+    sys.exit(0)  # raises SystemExit, so the atexit handler below runs
+
+atexit.register(shutdown)  # normal exit and Ctrl+C
+try:
+    signal.signal(signal.SIGTERM, handleExitSignal)  # kill / systemctl stop
+    signal.signal(signal.SIGHUP, handleExitSignal)   # SSH window closed
+except ValueError:
+    pass  # not in the main thread (e.g. some reloaders); atexit still covers Ctrl+C
+
 @app.route("/mode", methods=['POST'])
 def handleMode():
-    global mode, threshold_mm, threadRunning
+    global mode, threshold_mm, dark_threshold, threadRunning
     new_mode = request.form.get("mode", mode)
     if new_mode not in (MODE_MANUAL, MODE_AUTO):
         return "Invalid mode", 400
     try:
         threshold_mm = max(0, min(255, int(request.form.get("threshold_mm", threshold_mm))))
+        dark_threshold = max(0, min(255, int(request.form.get("dark_threshold", dark_threshold))))
+        camera.motion_percent = max(1.0, min(50.0, float(request.form.get("motion_percent",
+                                                                          camera.motion_percent))))
     except ValueError:
         return "Invalid threshold", 400
     if new_mode == MODE_AUTO:
@@ -359,15 +502,31 @@ def handleSensor():
     reading, status_code = distance_sensor.read()
     return jsonify(reading), status_code
 
+def autoStatusFor(led):
+    """What automatic mode is doing with this light, or None in manual mode."""
+    status = auto_status.get(led.id)
+    if status is None:
+        return None
+    remaining = None
+    if status["off_at"] is not None:
+        remaining = max(0, round(status["off_at"] - time.time()))
+    return {"text": status["text"], "remaining_s": remaining, "duration_s": status["duration"]}
+
 @app.route("/status", methods=['GET'])
 def handleStatus():
     """Current mode and LED states, polled by the web page."""
     return jsonify({
         "mode": mode,
         "threshold_mm": threshold_mm,
+        "dark_threshold": dark_threshold,
+        "motion_percent": camera.motion_percent,
+        "brightness": camera.brightness,
+        "is_dark": is_dark,
+        "dark_brightness": dark_brightness,
         "flashing": threadRunning,
         "leds": [
-            {"id": led.id, "name": led.name, "brightness": led.brightness, "on": led.isOn}
+            {"id": led.id, "name": led.name, "brightness": led.brightness, "on": led.isOn,
+             "auto": autoStatusFor(led)}
             for led in leds
         ],
     })
@@ -383,6 +542,8 @@ def handleCameraLatest():
     if image["motion"] is not None:
         response.headers["X-Motion"] = "1" if image["motion"]["active"] else "0"
         response.headers["X-Motion-Percent"] = f'{image["motion"]["percent"]:.1f}'
+        if "brightness" in image["motion"]:
+            response.headers["X-Brightness"] = str(image["motion"]["brightness"])
     return response
 
 @app.route("/",methods=['GET','POST'])
@@ -423,4 +584,5 @@ def handleRoute():
             saveSettings()
         else:
             pass # unknown
-    return render_template("index.html", leds=leds, mode=mode, threshold_mm=threshold_mm)
+    return render_template("index.html", leds=leds, mode=mode, threshold_mm=threshold_mm,
+                           dark_threshold=dark_threshold, motion_percent=camera.motion_percent)

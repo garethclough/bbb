@@ -42,6 +42,8 @@
             <div class="card h-100 shadow-sm">
                 <div class="card-header d-flex align-items-center gap-2">
                     <strong class="me-auto">Camera</strong>
+                    <span id="cam-dark" class="badge text-bg-secondary">--</span>
+                    <span id="cam-light" class="badge text-bg-secondary">--</span>
                     <span id="cam-motion" class="badge text-bg-secondary">--</span>
                     <button type="button" id="cam-toggle" class="btn btn-sm btn-outline-secondary">Pause</button>
                 </div>
@@ -67,15 +69,34 @@
                                    {% if mode == 'auto' %}checked{% endif %}>
                             <label class="btn btn-outline-primary" for="mode-auto">Automatic</label>
                         </div>
-                        <label for="threshold" class="form-label">Turn lights on when closer than</label>
+                        <label for="threshold" class="form-label">Turn driveway light on when closer than</label>
                         <div class="input-group">
                             <input type="number" class="form-control" id="threshold" name="threshold_mm"
                                    min="0" max="255" value="{{ threshold_mm }}">
                             <span class="input-group-text">mm</span>
                         </div>
+                        <label for="dark-threshold" class="form-label mt-3">
+                            Dark when camera brightness is below
+                            <span class="text-body-secondary">(now: <span id="brightness-now">--</span>)</span>
+                        </label>
+                        <div class="input-group">
+                            <input type="number" class="form-control" id="dark-threshold" name="dark_threshold"
+                                   min="0" max="255" value="{{ dark_threshold }}">
+                            <span class="input-group-text">/ 255</span>
+                        </div>
+                        <label for="motion-percent" class="form-label mt-3 d-flex justify-content-between">
+                            <span>Motion when this much of the picture changes</span>
+                            <span id="motion-percent-value">{{ motion_percent|round(0)|int }}%</span>
+                        </label>
+                        <input type="range" class="form-range" id="motion-percent" name="motion_percent"
+                               min="1" max="50" step="1" value="{{ motion_percent }}">
+                        <div class="d-flex justify-content-between small text-body-secondary">
+                            <span>More sensitive</span><span>Less sensitive</span>
+                        </div>
                     </form>
                     <p id="auto-note" class="small text-body-secondary mt-3 mb-0 {% if mode != 'auto' %}d-none{% endif %}">
-                        Lights are controlled by the distance sensor. Manual buttons are disabled.
+                        Driveway: distance sensor. Doorway and Hall: camera motion (30 s).
+                        Lights only switch on when it's dark. Manual buttons are disabled.
                     </p>
                 </div>
             </div>
@@ -113,6 +134,16 @@
                     <span class="led-state small text-body-secondary">{{ 'On' if led.isOn else 'Off' }}</span>
                 </div>
                 <div class="card-body">
+                    <!-- What automatic mode is doing with this light (hidden in manual mode) -->
+                    <div class="led-auto mb-3 d-none">
+                        <div class="d-flex align-items-center gap-2 small">
+                            <span class="led-auto-text me-auto text-body-secondary"></span>
+                            <span class="led-auto-timer badge text-bg-warning d-none"></span>
+                        </div>
+                        <div class="led-auto-bar-wrap progress mt-1 d-none" style="height: .25rem;">
+                            <div class="led-auto-bar progress-bar bg-warning" style="width: 0%"></div>
+                        </div>
+                    </div>
                     <div class="btn-group w-100 mb-4" role="group">
                         <button type="button" class="btn btn-success led-action" data-action="ON"
                                 {% if mode == 'auto' %}disabled{% endif %}>On</button>
@@ -156,12 +187,17 @@
     // ---------- Mode ----------
     const modeForm = document.getElementById("mode-form");
     const thresholdEl = document.getElementById("threshold");
+    const darkThresholdEl = document.getElementById("dark-threshold");
+    const motionPercentEl = document.getElementById("motion-percent");
+    const motionPercentValueEl = document.getElementById("motion-percent-value");
     let thresholdMm = Number(thresholdEl.value);
 
     async function saveMode() {
         const mode = modeForm.querySelector("input[name=mode]:checked").value;
         try {
-            await post("/mode", { mode: mode, threshold_mm: thresholdEl.value });
+            await post("/mode", { mode: mode, threshold_mm: thresholdEl.value,
+                                  dark_threshold: darkThresholdEl.value,
+                                  motion_percent: motionPercentEl.value });
             refreshStatus();
         } catch (e) {
             showError(e.message);
@@ -170,6 +206,9 @@
 
     modeForm.querySelectorAll("input[name=mode]").forEach(r => r.addEventListener("change", saveMode));
     thresholdEl.addEventListener("change", saveMode);
+    darkThresholdEl.addEventListener("change", saveMode);
+    motionPercentEl.addEventListener("input", () => { motionPercentValueEl.textContent = motionPercentEl.value + "%"; });
+    motionPercentEl.addEventListener("change", saveMode);
     modeForm.addEventListener("submit", e => { e.preventDefault(); saveMode(); });
 
     // ---------- Lights ----------
@@ -214,12 +253,52 @@
             document.getElementById(auto ? "mode-auto" : "mode-manual").checked = true;
             if (document.activeElement !== thresholdEl) thresholdEl.value = status.threshold_mm;
             thresholdMm = status.threshold_mm;
+            if (document.activeElement !== darkThresholdEl) darkThresholdEl.value = status.dark_threshold;
+            if (document.activeElement !== motionPercentEl) {
+                motionPercentEl.value = status.motion_percent;
+                motionPercentValueEl.textContent = Math.round(status.motion_percent) + "%";
+            }
+
+            // Darkness
+            const camDark = document.getElementById("cam-dark");
+            document.getElementById("brightness-now").textContent =
+                status.brightness === null ? "--" : status.brightness;
+            // is_dark uses the last reading taken with all lights off (dark_brightness)
+            const used = status.dark_brightness;
+            const comparison = used === null ? "" :
+                " (" + used + (status.is_dark ? " < " : " ≥ ") + status.dark_threshold + ")";
+            if (status.is_dark === null) {
+                camDark.textContent = "Waiting for light reading";
+                camDark.className = "badge text-bg-secondary";
+            } else {
+                camDark.textContent = (status.is_dark ? "Dark" : "Light") + comparison;
+                camDark.className = "badge " + (status.is_dark ? "text-bg-dark border" : "text-bg-light border");
+            }
 
             status.leds.forEach(led => {
                 const card = document.querySelector(`.led-card[data-led-id="${led.id}"]`);
                 if (!card) return;
                 card.querySelector(".led-dot").classList.toggle("on", led.on);
                 card.querySelector(".led-state").textContent = led.on ? "On" : "Off";
+
+                // Automatic mode: why the light is on/off and how long is left
+                const autoEl = card.querySelector(".led-auto");
+                autoEl.classList.toggle("d-none", !led.auto);
+                if (led.auto) {
+                    const timerEl = card.querySelector(".led-auto-timer");
+                    const barWrap = card.querySelector(".led-auto-bar-wrap");
+                    const hasTimer = led.on && led.auto.remaining_s !== null;
+                    card.querySelector(".led-auto-text").textContent = led.auto.text;
+                    timerEl.classList.toggle("d-none", !hasTimer);
+                    barWrap.classList.toggle("d-none", !hasTimer || !led.auto.duration_s);
+                    if (hasTimer) {
+                        timerEl.textContent = "Off in " + led.auto.remaining_s + " s";
+                        if (led.auto.duration_s) {
+                            card.querySelector(".led-auto-bar").style.width =
+                                Math.min(100, led.auto.remaining_s / led.auto.duration_s * 100) + "%";
+                        }
+                    }
+                }
                 card.querySelectorAll(".led-action").forEach(b => { b.disabled = auto; });
                 const slider = card.querySelector(".led-brightness");
                 if (document.activeElement !== slider) {
@@ -272,6 +351,7 @@
     const camImageEl = document.getElementById("cam-image");
     const camToggleEl = document.getElementById("cam-toggle");
     const camMotionEl = document.getElementById("cam-motion");
+    const camLightEl = document.getElementById("cam-light");
     let camRunning = true;
     let camTimer = null;
     let camObjectUrl = null;
@@ -308,6 +388,12 @@
                         (motionPercent !== null ? " · " + motionPercent + "%" : "");
                     camMotionEl.className = "badge " + (motion === "1" ? "text-bg-danger" : "text-bg-secondary");
                 }
+
+                // Light level 0-255 for this frame
+                const brightness = response.headers.get("X-Brightness");
+                camLightEl.textContent = brightness === null
+                    ? "Light level not reported"
+                    : "Light level " + brightness + " / 255";
                 setCamStatus("Captured " + (capturedAt ? new Date(capturedAt).toLocaleTimeString() : "?"));
             } else {
                 let error = "Camera unavailable";

@@ -7,9 +7,15 @@
 *  Serial commands:
 *    get:camera        camera status
 *    get:image         JPEG:  IMAGE_START,<len>\n <jpeg> \nIMAGE_END
-*    get:motion        MOTION,<0|1>,<changed %>,<ms since last motion or -1>
+*    get:motion        MOTION,<0|1>,<changed %>,<ms since last motion or -1>,<light level 0-255>
+*    get:brightness    BRIGHTNESS,<light level 0-255>,<pixel average 0-255>,<exposure>,<gain>
+*                      light level allows for auto exposure; -1 = not available yet
 *    get:image:motion  MOTION line, then a JPEG (same format as get:image)
-*    reset             reboot now (prints RESETTING, then BOOT,SOFTWARE after restart)
+*    set:motion:<percent>[,<pixel>]
+*                      motion sensitivity: % of the picture that must change (0.1-100), and
+*                      optionally how much a pixel must change (1-255). Not saved: resets on reboot.
+*                      Replies MOTION_SETTINGS,<percent>,<pixel>
+*    reset            reboot now (prints RESETTING, then BOOT,SOFTWARE after restart)
 *    test:watchdog     hang on purpose; the watchdog should reboot it (BOOT,TASK_WATCHDOG)
 *
 *  On every start the board prints BOOT,<reason>, e.g. POWER_ON, SOFTWARE, TASK_WATCHDOG.
@@ -26,9 +32,19 @@
 
 // Motion detection: frames are decoded at 1/8 scale (QVGA -> 40x30) and compared
 #define MOTION_CHECK_MS        200   // how often to compare frames
-#define MOTION_PIXEL_THRESHOLD 25    // brightness change (0-255) for a pixel to count as changed
-#define MOTION_PERCENT         5.0   // % of pixels that must change to count as motion
+#define MOTION_PIXEL_THRESHOLD 25    // default: brightness change (0-255) for a pixel to count as changed
+#define MOTION_PERCENT         5.0   // default: % of pixels that must change to count as motion
 #define MOTION_HOLD_MS         2000  // report motion for this long after the last change
+
+// Light level: -log2(exposure x gain), mapped to 0-255.
+// Auto exposure keeps the picture roughly the same brightness, so pixel brightness says
+// little about the scene (covering the lens even raised it, as gain amplified noise).
+// How hard the camera is compensating - exposure x gain - is the real measure.
+// Calibrated on this board's OV3660 (exposure maxes out at 784 lines at QVGA):
+//   covered 784 x 15.5 -> ~10,  lit room 784 x 4.75 -> ~54,  bright 686 x 1.06 -> ~114
+// Tune these from the raw values that get:brightness prints.
+#define LIGHT_EV_MIN          -14.0f // value shown as light level 0 (pitch dark / covered)
+#define LIGHT_EV_MAX           -4.0f // value shown as light level 255 (direct sunlight)
 
 // AI Thinker ESP32-CAM pin configuration
 #define PWDN_GPIO_NUM     32
@@ -128,6 +144,87 @@ uint8_t prevFrame[MOTION_MAX_PIXELS];
 uint8_t rgb565Buf[MOTION_MAX_PIXELS * 2];
 size_t prevPixels = 0;               // 0 = no reference frame yet
 float lastChangedPercent = 0;
+float motionPercentThreshold = MOTION_PERCENT;     // changed by set:motion
+int motionPixelThreshold = MOTION_PIXEL_THRESHOLD; // changed by set:motion
+int lastBrightness = -1;             // light level 0-255 of the last frame, -1 = none yet
+int lastPixelAverage = -1;           // raw average pixel brightness 0-255
+int lastExposure = -1;               // sensor exposure (lines), -1 = couldn't read
+float lastGain = -1;                 // sensor analogue gain (x), -1 = couldn't read
+
+const char *exposureError = "not read yet";  // why the last exposure read failed (get:camera)
+
+// OV2640: 8-bit registers in two banks; bit 8 of the get_reg address selects the sensor bank
+bool readExposureOV2640(sensor_t *s, int &exposure, float &gain) {
+    const int SENSOR_BANK = 0x100;
+    int gainReg = s->get_reg(s, SENSOR_BANK | 0x00, 0xFF);  // GAIN
+    int reg04   = s->get_reg(s, SENSOR_BANK | 0x04, 0x03);  // AEC[1:0]
+    int aec     = s->get_reg(s, SENSOR_BANK | 0x10, 0xFF);  // AEC[9:2]
+    int reg45   = s->get_reg(s, SENSOR_BANK | 0x45, 0x3F);  // AEC[15:10]
+    if (gainReg < 0 || reg04 < 0 || aec < 0 || reg45 < 0) {
+        exposureError = "OV2640 register read failed";
+        return false;
+    }
+    exposure = (reg45 << 10) | (aec << 2) | reg04;
+    // Gain = (bit7+1)(bit6+1)(bit5+1)(bit4+1)(1 + bits[3:0]/16)
+    gain = ((gainReg >> 7 & 1) + 1) * ((gainReg >> 6 & 1) + 1) *
+           ((gainReg >> 5 & 1) + 1) * ((gainReg >> 4 & 1) + 1) *
+           (1.0f + (gainReg & 0x0F) / 16.0f);
+    return true;
+}
+
+// OV3660 / OV5640: 16-bit register addresses, same AEC/AGC layout
+bool readExposureOV3660(sensor_t *s, int &exposure, float &gain) {
+    int e0 = s->get_reg(s, 0x3500, 0xFF);  // exposure[19:16]
+    int e1 = s->get_reg(s, 0x3501, 0xFF);  // exposure[15:8]
+    int e2 = s->get_reg(s, 0x3502, 0xFF);  // exposure[7:0] (low 4 bits are fractional)
+    int g0 = s->get_reg(s, 0x350A, 0xFF);  // gain[9:8]
+    int g1 = s->get_reg(s, 0x350B, 0xFF);  // gain[7:0]
+    if (e0 < 0 || e1 < 0 || e2 < 0 || g0 < 0 || g1 < 0) {
+        exposureError = "OV3660/OV5640 register read failed";
+        return false;
+    }
+    exposure = ((e0 & 0x0F) << 12) | (e1 << 4) | (e2 >> 4);  // in lines
+    gain = (((g0 & 0x03) << 8) | g1) / 16.0f;                // 16 = 1x
+    if (gain < 1.0f) gain = 1.0f;
+    return true;
+}
+
+// Read the camera's current auto exposure and gain from its registers.
+bool readExposureAndGain(int &exposure, float &gain) {
+    sensor_t *s = esp_camera_sensor_get();
+    if (!s) {
+        exposureError = "no sensor";
+        return false;
+    }
+    if (!s->get_reg) {
+        exposureError = "driver has no get_reg";
+        return false;
+    }
+    switch (s->id.PID) {
+        case OV2640_PID: return readExposureOV2640(s, exposure, gain);
+        case OV3660_PID:
+        case OV5640_PID: return readExposureOV3660(s, exposure, gain);
+        default:
+            exposureError = "unsupported sensor";
+            return false;
+    }
+}
+
+// Combine pixel brightness with exposure and gain into a 0-255 light level.
+int computeLightLevel(int pixelAverage) {
+    int exposure;
+    float gain;
+    if (!readExposureAndGain(exposure, gain)) {
+        lastExposure = -1;
+        lastGain = -1;
+        return pixelAverage;  // not an OV2640: fall back to plain pixel brightness
+    }
+    lastExposure = exposure;
+    lastGain = gain;
+    float ev = -log2f((float)max(exposure, 1) * gain);
+    float level = (ev - LIGHT_EV_MIN) * 255.0f / (LIGHT_EV_MAX - LIGHT_EV_MIN);
+    return constrain((int)level, 0, 255);
+}
 unsigned long lastMotionMs = 0;
 bool motionSeen = false;
 unsigned long lastMotionCheck = 0;
@@ -145,6 +242,7 @@ void checkMotion(camera_fb_t *fb) {
     }
 
     size_t changed = 0;
+    uint32_t brightnessSum = 0;
     for (size_t i = 0; i < pixels; i++) {
         // RGB565, high byte first -> approximate brightness 0-255
         uint16_t c = (rgb565Buf[2 * i] << 8) | rgb565Buf[2 * i + 1];
@@ -153,20 +251,23 @@ void checkMotion(camera_fb_t *fb) {
         uint8_t b = (c & 0x1F) << 3;
         uint8_t gray = (r * 77 + g * 150 + b * 29) >> 8;
 
-        if (prevPixels == pixels && abs((int)gray - (int)prevFrame[i]) > MOTION_PIXEL_THRESHOLD) {
+        if (prevPixels == pixels && abs((int)gray - (int)prevFrame[i]) > motionPixelThreshold) {
             changed++;
         }
         prevFrame[i] = gray;
+        brightnessSum += gray;
     }
 
     if (prevPixels == pixels) {
         lastChangedPercent = changed * 100.0f / pixels;
-        if (lastChangedPercent >= MOTION_PERCENT) {
+        if (lastChangedPercent >= motionPercentThreshold) {
             lastMotionMs = millis();
             motionSeen = true;
         }
     }
     prevPixels = pixels;
+    lastPixelAverage = brightnessSum / pixels;
+    lastBrightness = computeLightLevel(lastPixelAverage);
 }
 
 void updateMotion() {
@@ -183,14 +284,21 @@ void updateMotion() {
     esp_camera_fb_return(fb);
 }
 
+// Prints: BRIGHTNESS,<light level>,<pixel average>,<exposure>,<gain>
+// Updated every MOTION_CHECK_MS by updateMotion(). The raw values help tune LIGHT_EV_MIN/MAX.
+void printBrightness() {
+    Serial.printf("BRIGHTNESS,%d,%d,%d,%.2f\n", lastBrightness, lastPixelAverage, lastExposure, lastGain);
+}
+
 bool motionActive() {
     return motionSeen && millis() - lastMotionMs < MOTION_HOLD_MS;
 }
 
-// Prints: MOTION,<0|1>,<changed %>,<ms since last motion or -1>
+// Prints: MOTION,<0|1>,<changed %>,<ms since last motion or -1>,<brightness 0-255 or -1>
 void printMotion() {
     long since = motionSeen ? (long)(millis() - lastMotionMs) : -1;
-    Serial.printf("MOTION,%d,%.1f,%ld\n", motionActive() ? 1 : 0, lastChangedPercent, since);
+    Serial.printf("MOTION,%d,%.1f,%ld,%d\n", motionActive() ? 1 : 0, lastChangedPercent, since,
+                  lastBrightness);
 }
 
 // get:image:motion - MOTION line, then the JPEG
@@ -221,6 +329,30 @@ void printCameraStatus() {
         sensor_t *sensor = esp_camera_sensor_get();
 
         if (sensor != nullptr) {
+            camera_sensor_info_t *info = esp_camera_sensor_get_info(&sensor->id);
+            Serial.printf("Sensor       : %s (PID 0x%04X)\n", info ? info->name : "unknown", sensor->id.PID);
+
+            // Exposure diagnostics - raw register reads and the decoded values
+            if (sensor->get_reg) {
+                if (sensor->id.PID == OV2640_PID) {
+                    Serial.printf("Regs (OV2640): GAIN=%d REG04=%d AEC=%d REG45=%d\n",
+                                  sensor->get_reg(sensor, 0x100, 0xFF), sensor->get_reg(sensor, 0x104, 0xFF),
+                                  sensor->get_reg(sensor, 0x110, 0xFF), sensor->get_reg(sensor, 0x145, 0xFF));
+                } else {
+                    Serial.printf("Regs (16-bit): 3500=%d 3501=%d 3502=%d 350A=%d 350B=%d\n",
+                                  sensor->get_reg(sensor, 0x3500, 0xFF), sensor->get_reg(sensor, 0x3501, 0xFF),
+                                  sensor->get_reg(sensor, 0x3502, 0xFF), sensor->get_reg(sensor, 0x350A, 0xFF),
+                                  sensor->get_reg(sensor, 0x350B, 0xFF));
+                }
+            }
+            int exposure;
+            float gain;
+            if (readExposureAndGain(exposure, gain)) {
+                Serial.printf("Exposure     : %d lines, gain %.2fx\n", exposure, gain);
+            } else {
+                Serial.printf("Exposure     : unavailable (%s)\n", exposureError);
+            }
+
             Serial.print("Resolution   : ");
             switch (sensor->status.framesize) {
                 case FRAMESIZE_QQVGA:  Serial.println("160x120"); break;
@@ -245,6 +377,22 @@ void printCameraStatus() {
     Serial.println("===================================");
 }
 
+// set:motion:<percent>[,<pixel>] - e.g. "set:motion:10" or "set:motion:10,30"
+void setMotionSettings(String args) {
+    int comma = args.indexOf(',');
+    float percent = (comma < 0 ? args : args.substring(0, comma)).toFloat();
+    if (percent >= 0.1f && percent <= 100.0f) {
+        motionPercentThreshold = percent;
+    }
+    if (comma >= 0) {
+        int pixel = args.substring(comma + 1).toInt();
+        if (pixel >= 1 && pixel <= 255) {
+            motionPixelThreshold = pixel;
+        }
+    }
+    Serial.printf("MOTION_SETTINGS,%.1f,%d\n", motionPercentThreshold, motionPixelThreshold);
+}
+
 void handleSerial() {
 
     if (Serial.available()) {
@@ -256,10 +404,14 @@ void handleSerial() {
             printCameraStatus();
         } else if (command == "get:image") {
             getImage();
+        } else if (command == "get:brightness") {
+            printBrightness();
         } else if (command == "get:motion") {
             printMotion();
         } else if (command == "get:image:motion") {
             getImageWithMotion();
+        } else if (command.startsWith("set:motion:")) {
+            setMotionSettings(command.substring(11));
         } else if (command == "reset") {
             Serial.println("RESETTING");
             Serial.flush();
