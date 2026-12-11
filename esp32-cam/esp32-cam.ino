@@ -1,17 +1,51 @@
 /*
+*  Board: esp32 2.0.17
 *  Use Board: AI Thinker ESP32-CAM
 *
 *  Serial: 115200
+*
+*  Serial commands:
+*    get:camera        camera status
+*    get:image         JPEG:  IMAGE_START,<len>\n <jpeg> \nIMAGE_END
+*    get:motion        MOTION,<0|1>,<changed %>,<ms since last motion or -1>,<light level 0-255>
+*    get:brightness    BRIGHTNESS,<light level 0-255>,<pixel average 0-255>,<exposure>,<gain>
+*                      light level allows for auto exposure; -1 = not available yet
+*    get:image:motion  MOTION line, then a JPEG (same format as get:image)
+*    set:motion:<percent>[,<pixel>]
+*                      motion sensitivity: % of the picture that must change (0.1-100), and
+*                      optionally how much a pixel must change (1-255). Not saved: resets on reboot.
+*                      Replies MOTION_SETTINGS,<percent>,<pixel>
+*    reset            reboot now (prints RESETTING, then BOOT,SOFTWARE after restart)
+*    test:watchdog     hang on purpose; the watchdog should reboot it (BOOT,TASK_WATCHDOG)
+*
+*  On every start the board prints BOOT,<reason>, e.g. POWER_ON, SOFTWARE, TASK_WATCHDOG.
 */
 
 
 #include "esp_camera.h"
-#include <WiFi.h>
-#include <WebServer.h>
-#include "secrets.h"  // copy secrets.example.h to secrets.h and set your Wi-Fi credentials
+#include "img_converters.h"
+#include "esp_task_wdt.h"
 
-String ssid = WIFI_SSID;
-String password = WIFI_PASSWORD;
+// Watchdog: reboot if loop() stops running for this long, or the camera keeps failing
+#define WDT_TIMEOUT_S          10
+#define MAX_CAPTURE_FAILURES   5     // consecutive failed captures before rebooting
+
+// Motion detection: frames are decoded at 1/8 scale (QVGA -> 40x30) and compared
+#define MOTION_CHECK_MS        200   // how often to compare frames
+#define MOTION_PIXEL_THRESHOLD 25    // default: brightness change (0-255) for a pixel to count as changed
+#define MOTION_PERCENT         5.0   // default: % of pixels that must change to count as motion
+#define MOTION_HOLD_MS         2000  // report motion for this long after the last change
+#define MOTION_CONFIRM_FRAMES  2     // comparisons in a row over the threshold before it counts
+
+// Light level: -log2(exposure x gain), mapped to 0-255.
+// Auto exposure keeps the picture roughly the same brightness, so pixel brightness says
+// little about the scene (covering the lens even raised it, as gain amplified noise).
+// How hard the camera is compensating - exposure x gain - is the real measure.
+// Calibrated on this board's OV3660 (exposure maxes out at 784 lines at QVGA):
+//   covered 784 x 15.5 -> ~10,  lit room 784 x 4.75 -> ~54,  bright 686 x 1.06 -> ~114
+// Tune these from the raw values that get:brightness prints.
+#define LIGHT_EV_MIN          -14.0f // value shown as light level 0 (pitch dark / covered)
+#define LIGHT_EV_MAX           -4.0f // value shown as light level 255 (direct sunlight)
 
 // AI Thinker ESP32-CAM pin configuration
 #define PWDN_GPIO_NUM     32
@@ -33,82 +67,308 @@ String password = WIFI_PASSWORD;
 #define HREF_GPIO_NUM     23
 #define PCLK_GPIO_NUM     22
 
-WebServer server(80);
 bool cameraReady = false;
+int captureFailures = 0;
 
-void handleCapture() {
-    camera_fb_t * fb = esp_camera_fb_get();
+// esp_camera_fb_get() wrapper: reboots after MAX_CAPTURE_FAILURES failures in a row,
+// since a stuck camera usually needs a full restart to recover.
+camera_fb_t *grabFrame() {
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (fb) {
+        captureFailures = 0;
+        return fb;
+    }
+    if (++captureFailures >= MAX_CAPTURE_FAILURES) {
+        Serial.println("ERROR,CAMERA_STUCK_RESTARTING");
+        Serial.flush();
+        ESP.restart();
+    }
+    return nullptr;
+}
+
+const char *resetReasonName(esp_reset_reason_t reason) {
+    switch (reason) {
+        case ESP_RST_POWERON:  return "POWER_ON";
+        case ESP_RST_SW:       return "SOFTWARE";   // ESP.restart(), e.g. camera stuck
+        case ESP_RST_PANIC:    return "PANIC";
+        case ESP_RST_INT_WDT:  return "INTERRUPT_WATCHDOG";
+        case ESP_RST_TASK_WDT: return "TASK_WATCHDOG";
+        case ESP_RST_WDT:      return "OTHER_WATCHDOG";
+        case ESP_RST_BROWNOUT: return "BROWNOUT";
+        case ESP_RST_EXT:      return "EXTERNAL";
+        default:               return "OTHER";
+    }
+}
+
+void startWatchdog() {
+#if ESP_IDF_VERSION_MAJOR >= 5
+    // esp32 core 3.x
+    esp_task_wdt_config_t wdtConfig = {
+        .timeout_ms = WDT_TIMEOUT_S * 1000,
+        .idle_core_mask = 0,
+        .trigger_panic = true,
+    };
+    esp_task_wdt_reconfigure(&wdtConfig);
+#else
+    // esp32 core 2.x
+    esp_task_wdt_init(WDT_TIMEOUT_S, true);  // true = reboot when it fires
+#endif
+    esp_task_wdt_add(NULL);  // watch the loop() task
+}
+
+void getImage() {
+    camera_fb_t *fb = grabFrame();
 
     if (!fb) {
-        server.send(500, "text/plain", "Camera capture failed");
+        Serial.println("ERROR,CAMERA_CAPTURE_FAILED");
         return;
     }
 
-    server.sendHeader("Access-Control-Allow-Origin", "*");
-    server.sendHeader("Cache-Control", "no-store");
-    server.sendHeader("Content-Disposition", "inline; filename=capture.jpg");
+    // Send image header with JPEG size
+    Serial.printf("IMAGE_START,%u\n", fb->len);
 
-    server.setContentLength(fb->len);
-    server.send(200, "image/jpeg", "");
+    // Send JPEG binary data
+    Serial.write(fb->buf, fb->len);
 
-    WiFiClient client = server.client();
-    client.write(fb->buf, fb->len);
+    // Send completion marker
+    Serial.println("\nIMAGE_END");
 
+    // Release camera frame buffer
     esp_camera_fb_return(fb);
 }
 
-void handleRoot() {
-    server.send(200, "text/html",
-        "<html><body>"
-        "<h2>ESP32-CAM</h2>"
-        "<img src='/capture' width='640'>"
-        "<p><a href='/capture'>Capture image</a></p>"
-        "</body></html>");
+// ---------- Motion detection ----------
+
+#define MOTION_MAX_PIXELS (80 * 60)  // enough for VGA at 1/8 scale
+
+uint8_t prevFrame[MOTION_MAX_PIXELS];
+uint8_t rgb565Buf[MOTION_MAX_PIXELS * 2];
+size_t prevPixels = 0;               // 0 = no reference frame yet
+float lastChangedPercent = 0;
+float motionPercentThreshold = MOTION_PERCENT;     // changed by set:motion
+int motionPixelThreshold = MOTION_PIXEL_THRESHOLD; // changed by set:motion
+int lastBrightness = -1;             // light level 0-255 of the last frame, -1 = none yet
+int lastPixelAverage = -1;           // raw average pixel brightness 0-255
+int lastExposure = -1;               // sensor exposure (lines), -1 = couldn't read
+float lastGain = -1;                 // sensor analogue gain (x), -1 = couldn't read
+
+const char *exposureError = "not read yet";  // why the last exposure read failed (get:camera)
+
+// OV2640: 8-bit registers in two banks; bit 8 of the get_reg address selects the sensor bank
+bool readExposureOV2640(sensor_t *s, int &exposure, float &gain) {
+    const int SENSOR_BANK = 0x100;
+    int gainReg = s->get_reg(s, SENSOR_BANK | 0x00, 0xFF);  // GAIN
+    int reg04   = s->get_reg(s, SENSOR_BANK | 0x04, 0x03);  // AEC[1:0]
+    int aec     = s->get_reg(s, SENSOR_BANK | 0x10, 0xFF);  // AEC[9:2]
+    int reg45   = s->get_reg(s, SENSOR_BANK | 0x45, 0x3F);  // AEC[15:10]
+    if (gainReg < 0 || reg04 < 0 || aec < 0 || reg45 < 0) {
+        exposureError = "OV2640 register read failed";
+        return false;
+    }
+    exposure = (reg45 << 10) | (aec << 2) | reg04;
+    // Gain = (bit7+1)(bit6+1)(bit5+1)(bit4+1)(1 + bits[3:0]/16)
+    gain = ((gainReg >> 7 & 1) + 1) * ((gainReg >> 6 & 1) + 1) *
+           ((gainReg >> 5 & 1) + 1) * ((gainReg >> 4 & 1) + 1) *
+           (1.0f + (gainReg & 0x0F) / 16.0f);
+    return true;
 }
 
-void printWifiStatus() {
+// OV3660 / OV5640: 16-bit register addresses, same AEC/AGC layout
+bool readExposureOV3660(sensor_t *s, int &exposure, float &gain) {
+    int e0 = s->get_reg(s, 0x3500, 0xFF);  // exposure[19:16]
+    int e1 = s->get_reg(s, 0x3501, 0xFF);  // exposure[15:8]
+    int e2 = s->get_reg(s, 0x3502, 0xFF);  // exposure[7:0] (low 4 bits are fractional)
+    int g0 = s->get_reg(s, 0x350A, 0xFF);  // gain[9:8]
+    int g1 = s->get_reg(s, 0x350B, 0xFF);  // gain[7:0]
+    if (e0 < 0 || e1 < 0 || e2 < 0 || g0 < 0 || g1 < 0) {
+        exposureError = "OV3660/OV5640 register read failed";
+        return false;
+    }
+    exposure = ((e0 & 0x0F) << 12) | (e1 << 4) | (e2 >> 4);  // in lines
+    gain = (((g0 & 0x03) << 8) | g1) / 16.0f;                // 16 = 1x
+    if (gain < 1.0f) gain = 1.0f;
+    return true;
+}
 
-    Serial.println("\n========== WIFI STATUS ==========");
+// Read the camera's current auto exposure and gain from its registers.
+bool readExposureAndGain(int &exposure, float &gain) {
+    sensor_t *s = esp_camera_sensor_get();
+    if (!s) {
+        exposureError = "no sensor";
+        return false;
+    }
+    if (!s->get_reg) {
+        exposureError = "driver has no get_reg";
+        return false;
+    }
+    switch (s->id.PID) {
+        case OV2640_PID: return readExposureOV2640(s, exposure, gain);
+        case OV3660_PID:
+        case OV5640_PID: return readExposureOV3660(s, exposure, gain);
+        default:
+            exposureError = "unsupported sensor";
+            return false;
+    }
+}
 
-    if (WiFi.status() == WL_CONNECTED) {
+// Combine pixel brightness with exposure and gain into a 0-255 light level.
+int computeLightLevel(int pixelAverage) {
+    int exposure;
+    float gain;
+    if (!readExposureAndGain(exposure, gain)) {
+        lastExposure = -1;
+        lastGain = -1;
+        return pixelAverage;  // not an OV2640: fall back to plain pixel brightness
+    }
+    lastExposure = exposure;
+    lastGain = gain;
+    float ev = -log2f((float)max(exposure, 1) * gain);
+    float level = (ev - LIGHT_EV_MIN) * 255.0f / (LIGHT_EV_MAX - LIGHT_EV_MIN);
+    return constrain((int)level, 0, 255);
+}
+unsigned long lastMotionMs = 0;
+bool motionSeen = false;
+int prevMean = 0;                // average brightness of prevFrame
+int motionStreak = 0;            // comparisons in a row over the threshold
+float peakChangedPercent = 0;    // highest % while motion is held
 
-        Serial.println("Status       : Connected");
-        Serial.print("SSID         : ");
-        Serial.println(WiFi.SSID());
+bool motionActive() {
+    return motionSeen && millis() - lastMotionMs < MOTION_HOLD_MS;
+}
+unsigned long lastMotionCheck = 0;
 
-        Serial.print("IP Address   : ");
-        Serial.println(WiFi.localIP());
-
-        Serial.print("Gateway      : ");
-        Serial.println(WiFi.gatewayIP());
-
-        Serial.print("Subnet Mask  : ");
-        Serial.println(WiFi.subnetMask());
-
-        Serial.print("DNS 1        : ");
-        Serial.println(WiFi.dnsIP(0));
-
-        Serial.print("DNS 2        : ");
-        Serial.println(WiFi.dnsIP(1));
-
-        Serial.print("MAC Address  : ");
-        Serial.println(WiFi.macAddress());
-
-        Serial.print("WiFi Channel : ");
-        Serial.println(WiFi.channel());
-
-        Serial.print("Signal (RSSI): ");
-        Serial.print(WiFi.RSSI());
-        Serial.println(" dBm");
-
-    } else {
-
-        Serial.println("Status       : Disconnected");
-        Serial.print("WiFi Status  : ");
-        Serial.println(WiFi.status());
+// Compare a JPEG frame with the previous one; updates the motion state.
+void checkMotion(camera_fb_t *fb) {
+    size_t w = fb->width / 8;
+    size_t h = fb->height / 8;
+    size_t pixels = w * h;
+    if (pixels == 0 || pixels > MOTION_MAX_PIXELS) {
+        return;
+    }
+    if (!jpg2rgb565(fb->buf, fb->len, rgb565Buf, JPG_SCALE_8X)) {
+        return;
     }
 
-    Serial.println("=================================");
+    // Pass 1: RGB565 (high byte first) -> brightness 0-255, and the frame's average.
+    // The gray values are written over the start of rgb565Buf, which pass 1 has
+    // already read (byte i is written after bytes 2i and 2i+1 are read).
+    uint32_t brightnessSum = 0;
+    for (size_t i = 0; i < pixels; i++) {
+        uint16_t c = (rgb565Buf[2 * i] << 8) | rgb565Buf[2 * i + 1];
+        uint8_t r = (c >> 11) << 3;
+        uint8_t g = ((c >> 5) & 0x3F) << 2;
+        uint8_t b = (c & 0x1F) << 3;
+        uint8_t gray = (r * 77 + g * 150 + b * 29) >> 8;
+        rgb565Buf[i] = gray;
+        brightnessSum += gray;
+    }
+    int mean = brightnessSum / pixels;
+
+    // Pass 2: 3x3 blur into the second half of rgb565Buf. In the dark the camera runs
+    // at high gain and single pixels flicker; averaging neighbours cancels that out,
+    // while a real object covering several pixels still shows.
+    uint8_t *gray8 = rgb565Buf;
+    uint8_t *smooth = rgb565Buf + pixels;
+    for (size_t y = 0; y < h; y++) {
+        for (size_t x = 0; x < w; x++) {
+            int sum = 0, n = 0;
+            for (int dy = -1; dy <= 1; dy++) {
+                int yy = (int)y + dy;
+                if (yy < 0 || yy >= (int)h) continue;
+                for (int dx = -1; dx <= 1; dx++) {
+                    int xx = (int)x + dx;
+                    if (xx < 0 || xx >= (int)w) continue;
+                    sum += gray8[yy * w + xx];
+                    n++;
+                }
+            }
+            smooth[y * w + x] = sum / n;
+        }
+    }
+
+    // Pass 3: compare with the previous frame, after taking away each frame's
+    // average. A change of the whole picture's brightness (auto exposure hunting,
+    // mains flicker, a light switching) then cancels out; only local changes count.
+    size_t changed = 0;
+    for (size_t i = 0; i < pixels; i++) {
+        uint8_t gray = smooth[i];
+        if (prevPixels == pixels) {
+            int diff = ((int)gray - mean) - ((int)prevFrame[i] - prevMean);
+            if (abs(diff) > motionPixelThreshold) {
+                changed++;
+            }
+        }
+        prevFrame[i] = gray;
+    }
+
+    if (prevPixels == pixels) {
+        lastChangedPercent = changed * 100.0f / pixels;
+        // Only count it after MOTION_CONFIRM_FRAMES comparisons in a row, so one-off
+        // spikes don't trigger.
+        if (lastChangedPercent >= motionPercentThreshold) {
+            motionStreak++;
+        } else {
+            motionStreak = 0;
+        }
+        if (motionStreak >= MOTION_CONFIRM_FRAMES) {
+            // Peak % while motion is held, so get:motion shows what triggered it
+            if (!motionActive() || lastChangedPercent > peakChangedPercent) {
+                peakChangedPercent = lastChangedPercent;
+            }
+            lastMotionMs = millis();
+            motionSeen = true;
+        }
+    }
+    prevPixels = pixels;
+    prevMean = mean;
+    lastPixelAverage = mean;
+    lastBrightness = computeLightLevel(lastPixelAverage);
+}
+
+void updateMotion() {
+    if (!cameraReady || millis() - lastMotionCheck < MOTION_CHECK_MS) {
+        return;
+    }
+    lastMotionCheck = millis();
+
+    camera_fb_t *fb = grabFrame();
+    if (!fb) {
+        return;
+    }
+    checkMotion(fb);
+    esp_camera_fb_return(fb);
+}
+
+// Prints: BRIGHTNESS,<light level>,<pixel average>,<exposure>,<gain>
+// Updated every MOTION_CHECK_MS by updateMotion(). The raw values help tune LIGHT_EV_MIN/MAX.
+void printBrightness() {
+    Serial.printf("BRIGHTNESS,%d,%d,%d,%.2f\n", lastBrightness, lastPixelAverage, lastExposure, lastGain);
+}
+
+// Prints: MOTION,<0|1>,<changed %>,<ms since last motion or -1>,<brightness 0-255 or -1>
+// While motion is active the % is the peak that triggered it, otherwise the latest.
+void printMotion() {
+    long since = motionSeen ? (long)(millis() - lastMotionMs) : -1;
+    bool active = motionActive();
+    Serial.printf("MOTION,%d,%.1f,%ld,%d\n", active ? 1 : 0,
+                  active ? peakChangedPercent : lastChangedPercent, since, lastBrightness);
+}
+
+// get:image:motion - MOTION line, then the JPEG
+void getImageWithMotion() {
+    camera_fb_t *fb = grabFrame();
+    if (!fb) {
+        Serial.println("ERROR,CAMERA_CAPTURE_FAILED");
+        return;
+    }
+    checkMotion(fb);  // use this frame for motion too
+    lastMotionCheck = millis();
+
+    printMotion();
+    Serial.printf("IMAGE_START,%u\n", (unsigned)fb->len);
+    Serial.write(fb->buf, fb->len);
+    Serial.println("\nIMAGE_END");
+    esp_camera_fb_return(fb);
 }
 
 void printCameraStatus() {
@@ -122,6 +382,30 @@ void printCameraStatus() {
         sensor_t *sensor = esp_camera_sensor_get();
 
         if (sensor != nullptr) {
+            camera_sensor_info_t *info = esp_camera_sensor_get_info(&sensor->id);
+            Serial.printf("Sensor       : %s (PID 0x%04X)\n", info ? info->name : "unknown", sensor->id.PID);
+
+            // Exposure diagnostics - raw register reads and the decoded values
+            if (sensor->get_reg) {
+                if (sensor->id.PID == OV2640_PID) {
+                    Serial.printf("Regs (OV2640): GAIN=%d REG04=%d AEC=%d REG45=%d\n",
+                                  sensor->get_reg(sensor, 0x100, 0xFF), sensor->get_reg(sensor, 0x104, 0xFF),
+                                  sensor->get_reg(sensor, 0x110, 0xFF), sensor->get_reg(sensor, 0x145, 0xFF));
+                } else {
+                    Serial.printf("Regs (16-bit): 3500=%d 3501=%d 3502=%d 350A=%d 350B=%d\n",
+                                  sensor->get_reg(sensor, 0x3500, 0xFF), sensor->get_reg(sensor, 0x3501, 0xFF),
+                                  sensor->get_reg(sensor, 0x3502, 0xFF), sensor->get_reg(sensor, 0x350A, 0xFF),
+                                  sensor->get_reg(sensor, 0x350B, 0xFF));
+                }
+            }
+            int exposure;
+            float gain;
+            if (readExposureAndGain(exposure, gain)) {
+                Serial.printf("Exposure     : %d lines, gain %.2fx\n", exposure, gain);
+            } else {
+                Serial.printf("Exposure     : unavailable (%s)\n", exposureError);
+            }
+
             Serial.print("Resolution   : ");
             switch (sensor->status.framesize) {
                 case FRAMESIZE_QQVGA:  Serial.println("160x120"); break;
@@ -146,58 +430,20 @@ void printCameraStatus() {
     Serial.println("===================================");
 }
 
-void changeWiFi(String command) {
-
-    command.remove(0, 5);  // Remove "wifi:"
-
-    int separator = command.indexOf(',');
-
-    if (separator < 0) {
-        Serial.println("Usage: wifi:SSID,PASSWORD");
-        return;
+// set:motion:<percent>[,<pixel>] - e.g. "set:motion:10" or "set:motion:10,30"
+void setMotionSettings(String args) {
+    int comma = args.indexOf(',');
+    float percent = (comma < 0 ? args : args.substring(0, comma)).toFloat();
+    if (percent >= 0.1f && percent <= 100.0f) {
+        motionPercentThreshold = percent;
     }
-
-    String newSSID = command.substring(0, separator);
-    String newPassword = command.substring(separator + 1);
-
-    newSSID.trim();
-
-    if (newSSID.length() == 0) {
-        Serial.println("Invalid SSID");
-        return;
+    if (comma >= 0) {
+        int pixel = args.substring(comma + 1).toInt();
+        if (pixel >= 1 && pixel <= 255) {
+            motionPixelThreshold = pixel;
+        }
     }
-
-    Serial.println("Changing WiFi network...");
-
-    WiFi.disconnect(true);
-    delay(500);
-
-    ssid = newSSID;
-    password = newPassword;
-
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(ssid.c_str(), password.c_str());
-
-    Serial.print("Connecting to ");
-    Serial.println(ssid);
-
-    unsigned long start = millis();
-
-    while (WiFi.status() != WL_CONNECTED &&
-           millis() - start < 20000) {
-        delay(500);
-        Serial.print(".");
-    }
-
-    Serial.println();
-
-    if (WiFi.status() == WL_CONNECTED) {
-        Serial.println("WiFi connected!");
-        Serial.print("IP address: ");
-        Serial.println(WiFi.localIP());
-    } else {
-        Serial.println("WiFi connection failed!");
-    }
+    Serial.printf("MOTION_SETTINGS,%.1f,%d\n", motionPercentThreshold, motionPixelThreshold);
 }
 
 void handleSerial() {
@@ -207,57 +453,40 @@ void handleSerial() {
         String command = Serial.readStringUntil('\n');
         command.trim();
 
-        if (command == "get:status") {
-            printWifiStatus();
-        } else if (command == "get:camera") {
+        if (command == "get:camera") {
             printCameraStatus();
-        } else if (command.startsWith("wifi:")) {
-            changeWiFi(command);
+        } else if (command == "get:image") {
+            getImage();
+        } else if (command == "get:brightness") {
+            printBrightness();
+        } else if (command == "get:motion") {
+            printMotion();
+        } else if (command == "get:image:motion") {
+            getImageWithMotion();
+        } else if (command.startsWith("set:motion:")) {
+            setMotionSettings(command.substring(11));
+        } else if (command == "reset") {
+            Serial.println("RESETTING");
+            Serial.flush();
+            ESP.restart();  // comes back with BOOT,SOFTWARE
+        } else if (command == "test:watchdog") {
+            // Deliberately hang without feeding the watchdog. After WDT_TIMEOUT_S
+            // the board should reboot and print BOOT,TASK_WATCHDOG.
+            Serial.printf("HANGING,expect reboot in %d s\n", WDT_TIMEOUT_S);
+            Serial.flush();
+            while (true) {
+                delay(100);
+            }
         }
     }
 }
 
 void setup() {
-    bool wifiConnected = false;
-
     Serial.begin(115200);
     delay(2000);
 
-    Serial.println("\nWiFi test starting");
-
-    WiFi.mode(WIFI_STA);
-
-    Serial.println("Scanning networks...");
-
-    int n = WiFi.scanNetworks();
-
-    Serial.printf("Found %d networks\n", n);
-
-    for (int i = 0; i < n; i++) {
-        Serial.printf("%s : %d dBm\n",
-                      WiFi.SSID(i).c_str(),
-                      WiFi.RSSI(i));
-    }
-
-    Serial.println("\nConnecting...");
-
-    WiFi.begin(ssid.c_str(), password.c_str());
-
-    for (int i = 0; i < 20; i++) {
-        delay(1000);
-        Serial.printf("WiFi status: %d\n", (int)WiFi.status());
-
-        if (WiFi.status() == WL_CONNECTED) {
-            Serial.println("CONNECTED!");
-            Serial.println(WiFi.localIP());
-            wifiConnected = true;
-            break;
-        }
-    }
-
-    if (!wifiConnected) {
-        Serial.println("Connection timed out");
-    }
+    // Tells the host why the board (re)started, e.g. BOOT,TASK_WATCHDOG
+    Serial.printf("BOOT,%s\n", resetReasonName(esp_reset_reason()));
 
     camera_config_t config;
 
@@ -287,7 +516,7 @@ void setup() {
     config.xclk_freq_hz = 20000000;
     config.pixel_format = PIXFORMAT_JPEG;
 
-    config.frame_size = FRAMESIZE_VGA;
+    config.frame_size = FRAMESIZE_QVGA;  // 320x240: faster motion detection and serial transfer
     config.jpeg_quality = 12;
     config.fb_count = 1;
     config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
@@ -299,16 +528,12 @@ void setup() {
         cameraReady = true;
     }
 
-    server.on("/", handleRoot);
-    server.on("/capture", handleCapture);
-
-    server.begin();
-
-    Serial.println("Web server started");
+    startWatchdog();
 }
 
 void loop() {
-    server.handleClient();
+    esp_task_wdt_reset();  // "still alive" - if this stops for WDT_TIMEOUT_S, the board reboots
     handleSerial();
+    updateMotion();
     delay(20);
 }

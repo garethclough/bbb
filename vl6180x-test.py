@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Diagnostic for VL6180X ambient light (ALS) always reading 0.
 
-Usage: python3 vl6180x_als_test.py [--bus 2]
+Usage: python3 vl6180x-test.py [--bus 2]
 Paste the full output back.
 """
 import argparse
