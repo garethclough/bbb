@@ -76,7 +76,7 @@
                             <span class="input-group-text">mm</span>
                         </div>
                         <label for="dark-threshold" class="form-label mt-3">
-                            Dark when camera brightness is below
+                            Dark when the average light level is below
                             <span class="text-body-secondary">(now: <span id="brightness-now">--</span>)</span>
                         </label>
                         <div class="input-group">
@@ -262,8 +262,8 @@
             // Darkness
             const camDark = document.getElementById("cam-dark");
             document.getElementById("brightness-now").textContent =
-                status.brightness === null ? "--" : status.brightness;
-            // is_dark uses the last reading taken with all lights off (dark_brightness)
+                status.light_average === null ? "--" : status.light_average;
+            // is_dark uses the light average read while all lights were off (dark_brightness)
             const used = status.dark_brightness;
             const comparison = used === null ? "" :
                 " (" + used + (status.is_dark ? " < " : " ≥ ") + status.dark_threshold + ")";
@@ -389,11 +389,13 @@
                     camMotionEl.className = "badge " + (motion === "1" ? "text-bg-danger" : "text-bg-secondary");
                 }
 
-                // Light level 0-255 for this frame
+                // Light level 0-255 for this frame, and the slow average used for darkness
                 const brightness = response.headers.get("X-Brightness");
+                const lightAverage = response.headers.get("X-Light-Average");
                 camLightEl.textContent = brightness === null
                     ? "Light level not reported"
-                    : "Light level " + brightness + " / 255";
+                    : "Light level " + brightness + " / 255" +
+                      (lightAverage !== null ? " · average " + lightAverage : "");
                 setCamStatus("Captured " + (capturedAt ? new Date(capturedAt).toLocaleTimeString() : "?"));
             } else {
                 let error = "Camera unavailable";

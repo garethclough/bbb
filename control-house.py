@@ -163,6 +163,9 @@ class ESP32Camera:
         self.last_still_time = 0.0   # time.time() a frame without motion was requested
         self.brightness = None       # average brightness 0-255 of the latest frame
         self.brightness_time = 0.0   # time.time() when brightness was last updated
+        self.light_average = None    # ESP32's slow night/day light average 0-255 (used for darkness)
+        self.light_average_time = 0.0  # time.time() when light_average was last updated
+        self.lights_on = lambda: False  # replaced once the LEDs exist; sent to the ESP32
         self.motion_percent = DEFAULT_MOTION_PERCENT  # sent to the ESP32 with every capture
         self.lock = threading.Lock()
 
@@ -209,6 +212,9 @@ class ESP32Camera:
             # Send the sensitivity every time: the ESP32 forgets it when it reboots.
             # Its MOTION_SETTINGS reply is skipped by the header loop below.
             ser.write(f"set:motion:{self.motion_percent:.1f}\n".encode())
+            # Tell the ESP32 whether our lights are on, so it leaves them out of its
+            # night/day light average. Its LIGHTS reply is skipped like MOTION_SETTINGS.
+            ser.write(f"set:lights:{1 if self.lights_on() else 0}\n".encode())
             ser.write(b"get:image:motion\n")
         else:
             ser.write(b"get:image\n")
@@ -227,6 +233,9 @@ class ESP32Camera:
                 # 5th field (newer sketch): average brightness 0-255, -1 if unknown
                 if len(parts) > 4 and int(parts[4]) >= 0:
                     motion["brightness"] = int(parts[4])
+                # 6th field: slow night/day light average 0-255, -1 until it has a value
+                if len(parts) > 5 and int(parts[5]) >= 0:
+                    motion["light_average"] = int(parts[5])
             elif line.startswith("ERROR"):
                 raise RuntimeError(f"ESP32 reported {line}")
             if time.time() > deadline:
@@ -269,6 +278,9 @@ class ESP32Camera:
                 if motion and "brightness" in motion:
                     self.brightness = motion["brightness"]
                     self.brightness_time = time.time()
+                if motion and "light_average" in motion:
+                    self.light_average = motion["light_average"]
+                    self.light_average_time = time.time()
                 self.last_error = None
             except serial.SerialException as e:
                 # Port missing or unplugged: reconnect on the next pass
@@ -307,6 +319,7 @@ leds = [doorway_led, hall_led, driveway_led]
 distance_sensor = DistanceSensor("vl6180x", "Distance Sensor", bus_num=2)
 
 camera = ESP32Camera()
+camera.lights_on = lambda: any(led.isOn for led in leds)
 camera.start()
 
 def loadSettings():
@@ -368,9 +381,10 @@ def autoThread():
     """Runs forever; only drives the LEDs while in automatic mode.
     Driveway light: on while something is within threshold_mm of the distance sensor.
     Doorway and Hall lights: on for DOORWAY_MOTION_ON_TIME after the camera sees motion.
-    Lights are only on while it's dark. Darkness uses the last light reading taken with
-    all lights off, so the lights' own glow can't change it, while a new dark_threshold
-    from the web page takes effect immediately."""
+    Lights are only on while it's dark. Darkness uses the ESP32's slow night/day light
+    average, read while all lights are off, so the lights' own glow can't change it (the
+    ESP32 also leaves lit frames out of the average). A new dark_threshold from the web
+    page takes effect immediately."""
     global is_dark, dark_brightness, auto_status
     start_time = time.time()
     last_seen = 0.0
@@ -389,11 +403,11 @@ def autoThread():
             settling = False
             settled_at = now
 
-        # Darkness. Our own lights brighten the picture, so only take a new reading
-        # while all lights are off and the picture has settled after the last switch.
+        # Darkness, from the ESP32's light average. Our own lights brighten the picture, so
+        # only take a new reading while all lights are off and the picture has settled.
         if (not any(led.isOn for led in leds) and not settling
-                and camera.brightness is not None and camera.brightness_time > settled_at):
-            dark_brightness = camera.brightness
+                and camera.light_average is not None and camera.light_average_time > settled_at):
+            dark_brightness = camera.light_average
         camera_silent = now - camera.brightness_time > CAMERA_BRIGHTNESS_STALE
         if camera_silent and now - start_time > CAMERA_BRIGHTNESS_STALE:
             is_dark = True  # no camera readings: assume dark so the distance sensor still works
@@ -524,6 +538,7 @@ def handleStatus():
         "dark_threshold": dark_threshold,
         "motion_percent": camera.motion_percent,
         "brightness": camera.brightness,
+        "light_average": camera.light_average,
         "is_dark": is_dark,
         "dark_brightness": dark_brightness,
         "flashing": threadRunning,
@@ -547,6 +562,8 @@ def handleCameraLatest():
         response.headers["X-Motion-Percent"] = f'{image["motion"]["percent"]:.1f}'
         if "brightness" in image["motion"]:
             response.headers["X-Brightness"] = str(image["motion"]["brightness"])
+        if "light_average" in image["motion"]:
+            response.headers["X-Light-Average"] = str(image["motion"]["light_average"])
     return response
 
 @app.route("/",methods=['GET','POST'])

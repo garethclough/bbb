@@ -46,6 +46,15 @@
 // Tune these from the raw values that get:brightness prints.
 #define LIGHT_EV_MIN          -14.0f // value shown as light level 0 (pitch dark / covered)
 #define LIGHT_EV_MAX           -4.0f // value shown as light level 255 (direct sunlight)
+// Average light level, for telling night from day. Slow-moving, so people walking past or
+// a car's headlights don't flip it. Frames are skipped while there's motion, while the
+// BeagleBone's lights are on (it sends set:lights:<0|1>) and for LIGHT_SETTLE_MS after they
+// go off, so our own lights never count as daylight.
+#define AVERAGE_LIGHT_LEVELS      200     // averaging span in frames (~40 s at one frame per 200 ms)
+#define LIGHT_LEVEL_OUTLIERS       20     // skip frames this far or more from the average...
+#define LIGHT_RESYNC_MS        10000     // ...unless they stay on the same side this long
+#define LIGHT_SETTLE_MS         10000     // after the BeagleBone's lights go off, wait for auto exposure
+#define LIGHTS_REPORT_MS        10000     // set:lights expires after this long without a repeat
 
 // AI Thinker ESP32-CAM pin configuration
 #define PWDN_GPIO_NUM     32
@@ -69,6 +78,13 @@
 
 bool cameraReady = false;
 int captureFailures = 0;
+int averageLightLevel = -1;        // 0-255, -1 = not available yet
+float averageLight = -1;           // unrounded average behind averageLightLevel
+bool bbbLightsOn = false;          // last set:lights value
+unsigned long bbbLightsReportMs = 0;  // when set:lights was last received
+unsigned long bbbLightsOffMs = 0;     // when the BeagleBone's lights last went off
+unsigned long lightOutlierSinceMs = 0; // start of the current run of outlier frames, 0 = none
+int lightOutlierSign = 0;             // +1 brighter / -1 darker than the average
 
 // esp_camera_fb_get() wrapper: reboots after MAX_CAPTURE_FAILURES failures in a row,
 // since a stuck camera usually needs a full restart to recover.
@@ -323,6 +339,53 @@ void checkMotion(camera_fb_t *fb) {
     prevMean = mean;
     lastPixelAverage = mean;
     lastBrightness = computeLightLevel(lastPixelAverage);
+    updateAverageLight();
+}
+
+// Fold lastBrightness into the slow night/day average (see AVERAGE_LIGHT_LEVELS).
+void updateAverageLight() {
+    unsigned long now = millis();
+    bool lightsOn = bbbLightsOn && now - bbbLightsReportMs < LIGHTS_REPORT_MS;
+    bool settling = bbbLightsOffMs != 0 && now - bbbLightsOffMs < LIGHT_SETTLE_MS;
+    if (lightsOn || settling || motionActive()) {
+        lightOutlierSinceMs = 0;
+        return;  // this frame doesn't show the natural light level
+    }
+
+    if (averageLight < 0) {
+        averageLight = lastBrightness;  // first usable frame
+    } else {
+        float diff = lastBrightness - averageLight;
+        if (fabsf(diff) < LIGHT_LEVEL_OUTLIERS) {
+            averageLight += diff / AVERAGE_LIGHT_LEVELS;  // float, so it can rise as well as fall
+            lightOutlierSinceMs = 0;
+        } else {
+            // Outlier: skip it, but if the light has really changed (frames stay on the same
+            // side for LIGHT_RESYNC_MS) jump to the new level.
+            int sign = diff > 0 ? 1 : -1;
+            if (lightOutlierSinceMs == 0 || sign != lightOutlierSign) {
+                lightOutlierSinceMs = now;
+                lightOutlierSign = sign;
+            } else if (now - lightOutlierSinceMs >= LIGHT_RESYNC_MS) {
+                averageLight = lastBrightness;
+                lightOutlierSinceMs = 0;
+            }
+        }
+    }
+    averageLightLevel = (int)(averageLight + 0.5f);
+}
+
+// set:lights:<0|1> - the BeagleBone says whether any of its lights are on. Resent with every
+// request; expires after LIGHTS_REPORT_MS so a stopped BeagleBone can't freeze the average.
+void setLights(bool on) {
+    unsigned long now = millis();
+    bool wasOn = bbbLightsOn && now - bbbLightsReportMs < LIGHTS_REPORT_MS;
+    if (wasOn && !on) {
+        bbbLightsOffMs = now;
+    }
+    bbbLightsOn = on;
+    bbbLightsReportMs = now;
+    Serial.printf("LIGHTS,%d\n", on ? 1 : 0);
 }
 
 void updateMotion() {
@@ -339,19 +402,20 @@ void updateMotion() {
     esp_camera_fb_return(fb);
 }
 
-// Prints: BRIGHTNESS,<light level>,<pixel average>,<exposure>,<gain>
+// Prints: BRIGHTNESS,<light level>,<pixel average>,<exposure>,<gain>,<average light level or -1>
 // Updated every MOTION_CHECK_MS by updateMotion(). The raw values help tune LIGHT_EV_MIN/MAX.
 void printBrightness() {
-    Serial.printf("BRIGHTNESS,%d,%d,%d,%.2f\n", lastBrightness, lastPixelAverage, lastExposure, lastGain);
+    Serial.printf("BRIGHTNESS,%d,%d,%d,%.2f,%d\n", lastBrightness, lastPixelAverage, lastExposure, lastGain, averageLightLevel);
 }
 
-// Prints: MOTION,<0|1>,<changed %>,<ms since last motion or -1>,<brightness 0-255 or -1>
+// Prints: MOTION,<0|1>,<changed %>,<ms since last motion or -1>,<brightness 0-255 or -1>,
+//         <average light level 0-255 or -1>
 // While motion is active the % is the peak that triggered it, otherwise the latest.
 void printMotion() {
     long since = motionSeen ? (long)(millis() - lastMotionMs) : -1;
     bool active = motionActive();
-    Serial.printf("MOTION,%d,%.1f,%ld,%d\n", active ? 1 : 0,
-                  active ? peakChangedPercent : lastChangedPercent, since, lastBrightness);
+    Serial.printf("MOTION,%d,%.1f,%ld,%d,%d\n", active ? 1 : 0,
+                  active ? peakChangedPercent : lastChangedPercent, since, lastBrightness, averageLightLevel);
 }
 
 // get:image:motion - MOTION line, then the JPEG
@@ -465,6 +529,8 @@ void handleSerial() {
             getImageWithMotion();
         } else if (command.startsWith("set:motion:")) {
             setMotionSettings(command.substring(11));
+        } else if (command.startsWith("set:lights:")) {
+            setLights(command.substring(11).toInt() != 0);
         } else if (command == "reset") {
             Serial.println("RESETTING");
             Serial.flush();
